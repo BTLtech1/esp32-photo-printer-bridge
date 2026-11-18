@@ -57,7 +57,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.9"
+#define FW_VERSION    "0.10.10"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -124,6 +124,8 @@ std::vector<uint32_t> jobFilesToDelete;  // printed photos whose saved copies lo
 SemaphoreHandle_t persistMtx = nullptr;  // held while a waiting photo is being written to flash
 String latestVersion = "";         // newest version on the install page, once checked
 volatile bool otaRequested = false;
+bool haveHomeWifi = false;         // a home Wi-Fi is saved
+static uint32_t staNext = 0, staTryUntil = 0; static bool staEver = false;   // our own, gentle reconnecting (see loop)
 volatile int otaState = 0, otaPct = 0;   // online update: 0 idle, 1 downloading, 2 installed (restarting), 3 failed
 String otaErr;
 String lastWhy = "";               // last printer problem logged
@@ -2961,7 +2963,8 @@ static void handleRoot() {
        "<title>BTL Photo Printer Bridge</title>";
   h += PAGE_STYLE;
   h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=mut>v" FW_VERSION;
-  if (apOn) h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString();
+  if (apOn) { int n = WiFi.softAPgetStationNum();
+    h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString() + " (" + String(n) + (n == 1 ? " device" : " devices") + " connected)"; }
   h += " &middot; home Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
 
   if (apOn && apPass == "printphoto" && ftpPass == "print")
@@ -3673,6 +3676,7 @@ static bool connectWifi() {
       return false;
     }
   }
+  haveHomeWifi = true;
   bootMark("connecting to saved Wi-Fi");
   Serial.println("Connecting to Wi-Fi");          // no dots: they'd hide the installer's replies
   uint32_t t = millis();
@@ -3849,7 +3853,11 @@ void setup() {
   if (apOn) bootMark("camera network up");
   bool wifiOk = connectWifi();
   esp_log_level_set("*", ESP_LOG_ERROR);
-  bootMark(wifiOk ? "home Wi-Fi connected" : "no home Wi-Fi (keeps trying in the background)");
+  // Searching for the home Wi-Fi takes the radio away from the bridge's own network every few seconds, and
+  // cameras then can't connect to it. So away from home the bridge stops searching (see loop for when it looks again).
+  WiFi.setAutoReconnect(false);
+  if (!wifiOk && haveHomeWifi) { esp_wifi_disconnect(); staNext = millis() + 300000; }
+  bootMark(wifiOk ? "home Wi-Fi connected" : "no home Wi-Fi");
   if (wifiOk) improvShowAddress();
 
   persistMtx = xSemaphoreCreateMutex();
@@ -3869,6 +3877,7 @@ void setup() {
   if (oledOk) blog("Small OLED found on IO4/IO5");
   if (oledOk) oledNote("Ready", wifiOk ? WiFi.localIP().toString().c_str() : AP_IP.toString().c_str(), 3000);
   if (apOn) blog("Camera network %s: address %s", apSsid.c_str(), AP_IP.toString().c_str());
+  if (haveHomeWifi && !wifiOk) blog("Home Wi-Fi not found - not searching for it while anything is connected here, so cameras can connect");
   if (wifiOk) blog("Bridge ready at http://%s  (PSRAM %s, %u KB internal RAM free, resizer buffers %s)", WiFi.localIP().toString().c_str(), psramFound() ? "on" : "OFF",
                    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), resSums ? "reserved" : "NOT reserved");
   else blog("Home Wi-Fi not connected - page at http://%s on the camera network  (PSRAM %s)", AP_IP.toString().c_str(), psramFound() ? "on" : "OFF");
@@ -3962,12 +3971,33 @@ void loop() {
     if (paperLeft() == 0) blog("Paper tray: count says it's empty - refill and press Paper loaded");
     if (printsLeft() == 5) blog("Ink cassette: 5 prints left - have a new pack ready");
     if (printsLeft() == 0) blog("Ink cassette: count says it's used up - put in a new pack and press New cassette"); }
+  if (apOn) {                                     // who's on the bridge's own network: tells "camera can't join Wi-Fi" from "joined but can't send"
+    static int wasSta = 0; static uint32_t staChk = 0;
+    if (millis() - staChk > 1000) {
+      staChk = millis();
+      int n = WiFi.softAPgetStationNum();
+      if (n != wasSta) { blog(n > wasSta ? "A device joined the bridge's Wi-Fi (%d connected now)" : "A device left the bridge's Wi-Fi (%d connected now)", n); wasSta = n; }
+    }
+  }
   static bool wasUp = false;                      // home Wi-Fi can come and go; note it in the log
   bool up = WiFi.status() == WL_CONNECTED;
   if (up != wasUp) {
     wasUp = up;
     if (up) { improvShowAddress(); blog("Home Wi-Fi connected: http://%s", WiFi.localIP().toString().c_str()); }
-    else blog("Home Wi-Fi lost - reconnecting in the background (camera network keeps working)");
+    else { blog("Home Wi-Fi lost - trying again every 30 seconds"); staNext = millis() + 3000; staTryUntil = 0; }
+  }
+  if (up) { staEver = true; staTryUntil = 0; }
+  else if (haveHomeWifi) {
+    // Each try takes the radio off the bridge's own network for a few seconds. If the home Wi-Fi was there
+    // earlier, keep trying (every 30 s). If it was never found since power-on, we're probably in the field:
+    // only look every 5 minutes, and only while no camera or printer is on the bridge's network.
+    uint32_t now = millis();
+    if (staTryUntil) {
+      if ((int32_t)(now - staTryUntil) > 0) { esp_wifi_disconnect(); staTryUntil = 0; staNext = now + (staEver ? 30000 : 300000); }
+    } else if ((int32_t)(now - staNext) > 0) {
+      if (staEver || WiFi.softAPgetStationNum() == 0) { WiFi.reconnect(); staTryUntil = now + 12000; }
+      else staNext = now + 60000;
+    }
   }
   delay(2);
 }
