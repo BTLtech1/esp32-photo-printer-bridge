@@ -57,7 +57,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.8"
+#define FW_VERSION    "0.10.9"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -124,6 +124,8 @@ std::vector<uint32_t> jobFilesToDelete;  // printed photos whose saved copies lo
 SemaphoreHandle_t persistMtx = nullptr;  // held while a waiting photo is being written to flash
 String latestVersion = "";         // newest version on the install page, once checked
 volatile bool otaRequested = false;
+volatile int otaState = 0, otaPct = 0;   // online update: 0 idle, 1 downloading, 2 installed (restarting), 3 failed
+String otaErr;
 String lastWhy = "";               // last printer problem logged
 // Which printer gets each photo
 #define DEST_SELPHY 1
@@ -3368,23 +3370,51 @@ static void handleCheckUpdate() {
 
 static void handleOnlineUpdate() {
   if (!latestVersion.length() || !newerThan(latestVersion, FW_VERSION)) { redirectHome(); return; }
-  server.send(200, "text/html", "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-              "<meta http-equiv=refresh content='60;url=/'><body style='font-family:sans-serif;padding:20px'>"
-              "<h2>Updating to " + latestVersion + "</h2><p>Downloading and installing. The bridge restarts by itself in about a minute; "
-              "this page reloads then. Don't unplug it meanwhile.</p></body>");
+  String h = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Updating</title>";
+  h += PAGE_STYLE;
+  h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=card><h2>Updating to " + esc(latestVersion) + "</h2>"
+       "<div style='background:#333;border-radius:6px;height:14px;overflow:hidden'><div id=b style='background:var(--acc);height:100%;width:0%;transition:width .4s'></div></div>"
+       "<p id=m>Starting the download...</p><p class=mut>Don't unplug the bridge. Settings, counters and waiting photos are kept.</p></div>"
+       "<script>var t0=Date.now(),done=0;function back(){fetch('/status').then(function(){location='/'}).catch(function(){setTimeout(back,1500)})}"
+       "function tick(){if(done)return;fetch('/otastatus').then(function(r){return r.json()}).then(function(j){"
+       "if(j.s==1){b.style.width=j.p+'%';m.textContent='Downloading and installing: '+j.p+'%'}"
+       "else if(j.s==2){done=1;b.style.width='100%';m.textContent='Installed. The bridge is restarting; this page comes back by itself.';setTimeout(back,4000)}"
+       "else if(j.s==3){done=1;m.innerHTML='Update failed: '+j.e+'. Nothing changed. <a href=/ style=\"color:#8cf\">Back</a>'}"
+       "setTimeout(tick,700)}).catch(function(){if(Date.now()-t0>180000){location='/'}else setTimeout(tick,1200)})}"
+       "setTimeout(tick,800)</script></body></html>";
+  otaState = 1; otaPct = 0; otaErr = "";
+  server.send(200, "text/html", h);
   otaRequested = true;                                   // done from loop() once this page has gone out
 }
+static void handleOtaStatus() {
+  String e = otaErr; e.replace("\"", "'");
+  server.send(200, "application/json", "{\"s\":" + String(otaState) + ",\"p\":" + String(otaPct) + ",\"e\":\"" + e + "\"}");
+}
 
-// Runs from loop(): download the new firmware from the install page and switch to it.
+// Runs from loop(): download the new firmware from the install page and switch to it. The page asks
+// /otastatus for the progress, so the web server is kept answering while the download runs.
 static void runOnlineUpdate() {
   otaRequested = false;
   String url = UPDATE_SITE "/firmware/btl-photo-bridge-" + latestVersion + ".bin";
   blog("Updating from %s", url.c_str());
   NetworkClientSecure c;
   c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
-  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.rebootOnUpdate(false);
+  httpUpdate.onProgress([](int cur, int total) {
+    static uint32_t last = 0;
+    if (total > 0) otaPct = (int)((int64_t)cur * 100 / total);
+    if (millis() - last > 150) { last = millis(); server.handleClient(); }
+  });
   t_httpUpdate_return r = httpUpdate.update(c, url);
-  if (r != HTTP_UPDATE_OK) blog("Update failed: %s - nothing changed, still on %s", httpUpdate.getLastErrorString().c_str(), FW_VERSION);
+  if (r == HTTP_UPDATE_OK) {
+    otaPct = 100; otaState = 2;
+    blog("Update installed - restarting");
+    uint32_t t = millis();
+    while (millis() - t < 2500) { server.handleClient(); delay(10); }   // let the page hear the good news
+    ESP.restart();
+  }
+  otaErr = httpUpdate.getLastErrorString(); otaState = 3;
+  blog("Update failed: %s - nothing changed, still on %s", otaErr.c_str(), FW_VERSION);
 }
 
 // Firmware file uploaded from the page (works without internet, e.g. from a phone on BTL-Photo).
@@ -3409,8 +3439,8 @@ static void handleUploadUpdate() {
 static void handleUploadUpdateDone() {
   if (!updOk) { blog("Firmware update failed: %s - nothing changed", updErr.c_str()); redirectHome(); return; }
   blog("Firmware updated - restarting");
-  server.send(200, "text/html", "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content='20;url=/'>"
-              "<body style='font-family:sans-serif;padding:20px'><h2>Updated</h2><p>The bridge is restarting; this page reloads in 20 seconds.</p></body>");
+  server.send(200, "text/html", "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content='20;url=/'>"
+              "<body style='font-family:system-ui,sans-serif;background:#111;color:#eee;padding:20px'><h2>Updated</h2><p>The bridge is restarting; this page reloads in 20 seconds.</p></body>");
   restartAt = millis() + 1500;
 }
 
@@ -3857,6 +3887,7 @@ void setup() {
   server.on("/screencal", HTTP_POST, []() { if (!authOrAsk()) return; screenRecalibrate(); blog("Screen: touch setup started - tap the crosses on the screen"); redirectHome(); });
   server.on("/rediscover", HTTP_POST, []() { if (!authOrAsk()) return; printerFound = false; redirectHome(); });
   server.on("/usbcheck", HTTP_POST, []() { if (authOrAsk()) handleUsbCheck(); });
+  server.on("/otastatus", HTTP_GET, []() { if (authOrAsk()) handleOtaStatus(); });
   server.on("/usbdiag", HTTP_GET, []() { if (authOrAsk()) server.send(200, "text/plain", usbDiagText()); });
   server.on("/printerinfo", HTTP_GET, []() { if (authOrAsk()) handlePrinterInfo(); });
   server.on("/printerraw", HTTP_GET, []() { if (authOrAsk()) handlePrinterInfoRaw(true); });
