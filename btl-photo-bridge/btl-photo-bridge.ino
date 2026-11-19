@@ -57,7 +57,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.10"
+#define FW_VERSION    "0.10.11"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -138,10 +138,12 @@ String wmText      = "";
 int    wmMargin10  = 0;            // gap from the edges, tenths of a % of the short side (0 = in the corner)
 bool   routeStars  = true;         // 3 stars = label, 4 = SELPHY, 5 = both
 int    defaultDest = DEST_SELPHY;  // photos without those ratings
-bool   labelFwd    = true;         // send labels to a BTL label bridge on the network when none is plugged in here
+String labelPick;                  // the BTL label bridge chosen on the page (its name); empty = none, and none is ever used unasked
 IPAddress labelIP;                 // that bridge, once found
 String labelHostName;
-volatile bool labelOk = false;
+volatile bool labelOk = false;     // the chosen label bridge is on the network right now
+String labelSeen;                  // a label bridge seen on the network that has not been chosen
+IPAddress labelSeenIP;
 int    colWarm   = 0;        // -5 (cooler) .. +5 (warmer): the SELPHY's prints lean yellow, so cooler helps
 int    colCon    = 0;        // 0..3 contrast
 int    colSat    = 0;        // 0..3 color (saturation)
@@ -1432,7 +1434,7 @@ static bool authOrAsk() {
 static void printTask(void*) {
   uint32_t lastPoll = 0, lastDiscover = 0, lastLabelLook = 0;
   for (;;) {
-    if (labelFwd && !thermalActive() && (lastLabelLook == 0 || millis() - lastLabelLook > (labelOk ? 60000u : 15000u))) {
+    if (!thermalActive() && (lastLabelLook == 0 || millis() - lastLabelLook > (labelOk ? 60000u : 15000u))) {
       lastLabelLook = millis();
       labelDiscover();
     }
@@ -2499,7 +2501,9 @@ static ThermalCfg thermCfg() {
 }
 
 // ---- label printing (a label printer on this bridge's USB port, or a BTL label bridge on the network)
-static bool labelAvailable() { return thermalActive() || (labelFwd && labelOk); }
+static bool labelAvailable() { return thermalActive() || labelOk; }
+// A label printer has been set up on purpose: plugged into this bridge, or a label bridge chosen on the page.
+static bool labelSetUp() { return thermalActive() || labelPick.length() > 0; }
 
 static bool labelSend(const uint8_t* p, size_t n) {
   if (thermalActive()) {
@@ -2608,6 +2612,7 @@ static int printDest(int rating) {
 // Looks for a BTL label bridge on the camera network / home Wi-Fi (it advertises raw printing on port 9100).
 static void labelDiscover() {
   int n = MDNS.queryService("pdl-datastream", "tcp");
+  bool sawPick = false; String other; IPAddress otherIP;
   for (int i = 0; i < n; i++) {
     String host = MDNS.hostname(i);
     if (!host.startsWith("btl-printer")) continue;     // only our label bridges, never a SELPHY or other printer
@@ -2616,10 +2621,15 @@ static void labelDiscover() {
 #else
     IPAddress ip = MDNS.IP(i);
 #endif
-    if (!labelOk || ip != labelIP) blog("Found label bridge: %s (%s) - labels will print there", host.c_str(), ip.toString().c_str());
-    labelIP = ip; labelHostName = host; labelOk = true;
-    return;
+    if (labelPick.length() && host == labelPick) {
+      if (!labelOk || ip != labelIP) blog("Label bridge %s is on the network (%s) - photo labels print there", host.c_str(), ip.toString().c_str());
+      labelIP = ip; labelHostName = host; labelOk = true; sawPick = true;
+    } else if (!other.length()) { other = host; otherIP = ip; }
   }
+  // One that was never chosen is only mentioned, never used.
+  if (other.length() && other != labelSeen && !labelPick.length())
+    blog("Found label bridge %s (%s). It is NOT used for photos unless you choose it in the Label printer card.", other.c_str(), otherIP.toString().c_str());
+  labelSeen = other; labelSeenIP = otherIP;
 }
 
 struct CamBusyGuard { CamBusyGuard() { camBusy = true; storStartMs = millis(); screenWake(); } ~CamBusyGuard() { camBusy = false; } };
@@ -2681,7 +2691,7 @@ static String ftpStor(Client& d, const String& path) {
   int dest = printDest(rating);
   bool selphyOk = usbIppReady() || printerFound;
   if ((dest & DEST_LABEL) && (!labelAvailable() || !psramFound())) {
-    if (dest == DEST_LABEL && routeStars && rating == 3) blog("No label printer found - %s goes to the SELPHY instead", name.c_str());
+    if (dest == DEST_LABEL && routeStars && rating == 3 && labelSetUp()) blog("No label printer found - %s goes to the SELPHY instead", name.c_str());
     dest = DEST_SELPHY;
   } else if (dest == DEST_SELPHY && !selphyOk && labelAvailable() && psramFound()) {
     dest = DEST_LABEL;                                  // only a label printer here: use it
@@ -3012,15 +3022,19 @@ static void handleRoot() {
   h += "> Only print photos rated <select name=minr>";
   for (int i = 1; i <= 5; i++) h += "<option value=" + String(i) + (i == minRating ? " selected>" : ">") + String(i) + "&#9733;</option>";
   h += "</select> or more</label>"
-       "<label><input type=checkbox name=route";
-  if (routeStars) h += " checked";
-  h += "> Pick the printer with stars: <b>3&#9733; label, 4&#9733; SELPHY, 5&#9733; both</b> <span class=mut>(rate the photo, then press SET)</span></label>"
-       "<label>Other photos print on <select name=dest>";
-  {
-    const char* dn[3] = { "the SELPHY", "the label printer when one is connected, otherwise the SELPHY", "both (SELPHY only when no label printer)" };
+       "";
+  if (labelSetUp()) {
+    h += "<input type=hidden name=haslbl value=1><label><input type=checkbox name=route";
+    if (routeStars) h += " checked";
+    h += "> Pick the printer with stars: <b>3&#9733; label, 4&#9733; SELPHY, 5&#9733; both</b> <span class=mut>(rate the photo, then press SET)</span></label>"
+         "<label>Other photos print on <select name=dest>";
+    const char* dn[3] = { "the SELPHY", "the label printer when it is connected, otherwise the SELPHY", "both (SELPHY only when the label printer is away)" };
     for (int i = 1; i <= 3; i++) h += "<option value=" + String(i) + (defaultDest == i ? " selected>" : ">") + dn[i - 1] + "</option>";
+    h += "</select></label>";
+  } else {
+    h += "<div class=mut>Every photo prints on the SELPHY. <span>(No label printer is set up. To add one, see the Label printer card below.)</span></div>";
   }
-  h += "</select></label>"
+  h += ""
        "<label><input type=checkbox name=wm";
   if (wmOn) h += " checked";
   h += "> Put this in the corner of prints: <input name=wmt maxlength=40 style='width:14em' placeholder='yourwebsite.com' value='" + esc(wmText) + "'> "
@@ -3097,13 +3111,20 @@ static void handleRoot() {
     h += "<label>Tone <select name=ttone>";
     for (int v = -3; v <= 3; v++)
       h += "<option value=" + String(v) + (v == thermTone ? " selected>" : ">") + (v == 0 ? String("Normal") : v < 0 ? "Lighter " + String(-v) : "Darker " + String(v)) + "</option>";
-    h += "</select></label><label><input type=checkbox name=lfwd";
-    if (labelFwd) h += " checked";
-    h += "> No label printer plugged in here? Send labels to a <b>BTL label bridge</b> on the same Wi-Fi "
-         "<span class=mut>(in the field: set the label bridge to join " + esc(apSsid) + ")</span></label>";
-    h += "<div class=mut>Label printer now: " + (thermalActive() ? esc(usbName) + " on this bridge's USB port"
-         : labelOk ? "label bridge " + esc(labelHostName) + " (" + labelIP.toString() + ")" : String("none found")) + "</div>";
-    h += "<button>Save</button></form>"
+    h += "</select></label><button>Save</button></form>";
+    // A label bridge on the network is only ever used after it is chosen here.
+    h += "<div style='margin-top:10px;padding-top:10px;border-top:1px solid #333'><b>Label printer now:</b> ";
+    if (thermalActive()) h += esc(usbName) + " on this bridge's USB port</div>";
+    else if (labelPick.length()) {
+      h += "label bridge <b>" + esc(labelPick) + "</b> " + (labelOk ? "(connected, " + labelIP.toString() + ")" : String("(not on the network right now, so photos print on the SELPHY)"));
+      h += "<form method=post action=/labelpick style='margin-top:6px'><input type=hidden name=host value=''><button>Stop using it</button></form></div>";
+    } else if (labelSeen.length()) {
+      h += "none. A BTL label bridge is on this Wi-Fi: <b>" + esc(labelSeen) + "</b> (" + labelSeenIP.toString() + "). It is not used for photos unless you choose it."
+           "<form method=post action=/labelpick style='margin-top:6px'><input type=hidden name=host value='" + esc(labelSeen) + "'><button>Use " + esc(labelSeen) + " for photo labels</button></form></div>";
+    } else {
+      h += "none. <span class=mut>A BTL label bridge on the same Wi-Fi shows up here with a button to choose it (in the field: set the label bridge to join " + esc(apSsid) + ").</span></div>";
+    }
+    h += ""
          "<form method=post action=/labeltest style='margin-top:8px'><button>Print a test label</button> "
          "<span class=mut>(in the language chosen above; blank or garbage means try another language)</span></form></div>";
   }
@@ -3270,7 +3291,7 @@ static void handlePrinterInfoRaw(bool raw) {
 // ---- touchscreen hooks (btl_screen.cpp calls these from its own task)
 void screenGetInfo(ScreenInfo& si) {
   memset(&si, 0, sizeof(si));
-  si.link = (usbIppReady() || thermalActive()) ? 2 : printerFound ? 1 : (labelFwd && labelOk) ? 3 : 0;
+  si.link = (usbIppReady() || thermalActive()) ? 2 : printerFound ? 1 : labelOk ? 3 : 0;
   xSemaphoreTake(dataMtx, portMAX_DELAY);
   si.queued = (uint8_t)min((size_t)99, jobs.size());
   strlcpy(si.lastName, lastPhotoName, sizeof(si.lastName));
@@ -3286,7 +3307,7 @@ void screenGetInfo(ScreenInfo& si) {
   si.inkLeft = printsLeft(); si.inkCap = cassCap; si.paperLeft = paperLeft(); si.paperCap = paperCap;
   si.warm = colWarm; si.con = colCon; si.sat = colSat;
   si.busy = camBusy;
-  si.dest = (uint8_t)defaultDest;
+  si.dest = (uint8_t)(labelSetUp() ? defaultDest : DEST_SELPHY);
   if (si.state != SCR_ST_STOPPED) si.why[0] = 0;
   si.wm = wmText.length() ? (wmOn ? 1 : 0) : 2;
 }
@@ -3298,7 +3319,7 @@ void screenAction(int act, int v) {
     case SCR_ACT_SAT:  colSat = constrain(v, 0, 3); saveColor = true; break;
     case SCR_ACT_NEW_INK: cassUsed = 0; saveCass = true; scrLogAct = act; break;
     case SCR_ACT_PAPER_LOADED: paperUsed = 0; saveCass = true; scrLogAct = act; break;
-    case SCR_ACT_DEST: defaultDest = constrain(v, 1, 3); saveDest = true; break;
+    case SCR_ACT_DEST: if (labelSetUp()) { defaultDest = constrain(v, 1, 3); saveDest = true; } break;
     case SCR_ACT_WM: if (wmText.length()) { wmOn = !wmOn; saveWm = true; } break;
   }
 }
@@ -3454,12 +3475,28 @@ static void handleLabelSettings() {
   thermDpi = server.arg("tdpi").toInt() == 300 ? 300 : 203;
   thermDither = server.arg("tdith").toInt() == 1 ? 1 : 0;
   thermTone = constrain((int)server.arg("ttone").toInt(), -3, 3);
-  labelFwd = server.hasArg("lfwd"); prefs.putBool("lfwd", labelFwd);
-  if (!labelFwd) labelOk = false;
   prefs.putInt("tlang", thermLang); prefs.putInt("lw10", labelW10); prefs.putInt("lh10", labelH10);
   prefs.putInt("tdpi", thermDpi); prefs.putInt("tdith", thermDither); prefs.putInt("ttone", thermTone);
   blog("Label printer settings saved: %s, %.1f x %.1f in, %d dpi", thermLang == THERM_ZPL ? "ZPL" : thermLang == THERM_ESCPOS ? "ESC/POS" : "TSPL",
        labelW10 / 10.0, labelH10 / 10.0, thermDpi);
+  redirectHome();
+}
+
+// Chooses (or drops) the label bridge that photo labels go to. Only this page action can do it.
+static void handleLabelPick() {
+  String host = server.arg("host"); host.trim();
+  if (host.length() && !host.startsWith("btl-printer")) host = "";
+  labelPick = host; prefs.putString("lpick", labelPick);
+  labelOk = false;
+  if (host.length()) {
+    // Unrated photos stay on the SELPHY until that is changed on purpose in Print settings.
+    if (defaultDest != DEST_SELPHY && !thermalActive()) { defaultDest = DEST_SELPHY; prefs.putInt("dest", defaultDest); }
+    if (host == labelSeen) { labelIP = labelSeenIP; labelHostName = host; labelOk = true; labelSeen = ""; }
+    blog("Label bridge %s chosen for photo labels", host.c_str());
+  } else {
+    if (defaultDest != DEST_SELPHY && !thermalActive()) { defaultDest = DEST_SELPHY; prefs.putInt("dest", defaultDest); }
+    blog("No label bridge is used for photos now");
+  }
   redirectHome();
 }
 
@@ -3505,8 +3542,8 @@ static void handleCassette() {
 
 static void handleSettings() {
   printMode = server.arg("mode") == "rating" ? 1 : 0;
-  routeStars = server.hasArg("route");
-  defaultDest = constrain((int)server.arg("dest").toInt(), 1, 3);
+  if (server.hasArg("haslbl")) routeStars = server.hasArg("route");
+  if (server.hasArg("haslbl")) defaultDest = constrain((int)server.arg("dest").toInt(), 1, 3);
   prefs.putBool("route", routeStars); prefs.putInt("dest", defaultDest);
   int r = server.arg("minr").toInt();
   if (r >= 1 && r <= 5) minRating = r;
@@ -3691,11 +3728,11 @@ static void bootMark(const char* what) {         // progress markers in Serial M
 }
 
 // ---- the board's BOOT button: 1 click = show ink and paper left, 2 clicks = corner text on/off,
-// 3 clicks = next default printer. The board's color light answers:
+// (which printer photos go to is only changed on the page, never by the button). The board's color light answers:
 //   1 click: the ink count, two white flashes, then paper. The ink count is a color held for 2 s
 //            (red 0-9, orange 10s, yellow 20s, green 30s, cyan 40s, blue 50s, purple 60+), then one blink per unit.
 //            Paper is just green (5 sheets or more) or purple (under 5).
-//   2 clicks: green/red = text on/off.   3 clicks: blue/yellow/purple = SELPHY/label/both.
+//   2 clicks: green/red = text on/off.
 static const uint8_t ledPins[] = { 48, 38 };          // the color LED is on 48 or 38 depending on the board version
 static uint32_t ledOffAt = 0;
 struct LedStep { uint8_t r, g, b; uint16_t ms; };
@@ -3758,12 +3795,7 @@ static void serviceBootButton() {
     else if (clicks == 2) {
       if (!wmText.length()) { blog("BOOT button: no corner text set yet (Print settings)"); ledFlash(40, 0, 0, 300); }
       else { wmOn = !wmOn; saveWm = true; ledFlash(wmOn ? 0 : 40, wmOn ? 40 : 0, 0, 1200); }
-    } else {
-      defaultDest = defaultDest >= DEST_BOTH ? DEST_SELPHY : defaultDest + 1;
-      saveDest = true;
-      blog("Default printer: %s", defaultDest == DEST_LABEL ? "label printer (SELPHY when none)" : defaultDest == DEST_BOTH ? "both" : "SELPHY");
-      if (defaultDest == DEST_SELPHY) ledFlash(0, 0, 40, 1200); else if (defaultDest == DEST_LABEL) ledFlash(40, 30, 0, 1200); else ledFlash(30, 0, 40, 1200);
-    }
+    }                                                  // three or more clicks do nothing: the printer choice is only on the page
     screenWake();
     clicks = 0;
   }
@@ -3784,7 +3816,7 @@ void setup() {
 
   prefs.begin("btlphoto", false);
   printMode = prefs.getInt("mode", 0);
-  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelFwd = prefs.getBool("lfwd", true);
+  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelPick = prefs.getString("lpick", "");
   minRating = prefs.getInt("minr", 3);
   shrinkOn = prefs.getBool("shrink", true);
   skipResend = prefs.getBool("skipre", true);
@@ -3891,6 +3923,7 @@ void setup() {
   server.on("/settings", HTTP_POST, []() { if (authOrAsk()) handleSettings(); });
   server.on("/cassette", HTTP_POST, []() { if (authOrAsk()) handleCassette(); });
   server.on("/labelsettings", HTTP_POST, []() { if (authOrAsk()) handleLabelSettings(); });
+  server.on("/labelpick", HTTP_POST, []() { if (authOrAsk()) handleLabelPick(); });
   server.on("/labeltest", HTTP_POST, []() { if (authOrAsk()) handleLabelTest(); });
   server.on("/paper", HTTP_POST, []() { if (authOrAsk()) handlePaper(); });
   server.on("/screencal", HTTP_POST, []() { if (!authOrAsk()) return; screenRecalibrate(); blog("Screen: touch setup started - tap the crosses on the screen"); redirectHome(); });

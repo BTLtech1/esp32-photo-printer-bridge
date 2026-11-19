@@ -80,7 +80,7 @@ Set it up in the **Label printer** card on the bridge's page: the printer's lang
 
 ### Two printers at once: picking with stars
 
-With a SELPHY on this bridge and a label printer on a second board running the [BTL Print Bridge](https://github.com/BTLtech1/esp32-label-printer-bridge), each photo can go to either printer or both. Set the label bridge's Wi-Fi to this bridge's network (BTL-Photo); the photo bridge finds it by itself and sends it the finished label.
+With a SELPHY on this bridge and a label printer on a second board running the [BTL Print Bridge](https://github.com/BTLtech1/esp32-label-printer-bridge), each photo can go to either printer or both. Set the label bridge's Wi-Fi to this bridge's network (BTL-Photo); the photo bridge then lists it in its **Label printer** card with a button to choose it. A label bridge is never used until you choose it there, so a label printer that happens to be on the same Wi-Fi (one you use for shipping labels, say) is left alone.
 
 On the camera, rate the photo before pressing SET:
 
@@ -99,7 +99,7 @@ Turn on **Put this in the corner of prints** in Print settings and type your web
 
 Turn it on and off without the page:
 
-- **BOOT button** on the board: **1 click** = ink and paper left, shown on the board's light. The ink count is a color held for 2 seconds, then blinks: the color is the tens (red = under 10, orange = 10s, yellow = 20s, green = 30s, cyan = 40s, blue = 50s, purple = 60 or more) and each blink is one more. So orange then 4 blinks = 14. Ink comes first; a fast red flicker means none left. Then two white flashes, then paper: green = 5 sheets or more, purple = under 5, a fast purple flicker = none. **2 clicks** = corner text on/off (green for on, red for off). **3 clicks** = next default printer (blue = SELPHY, yellow = label printer, purple = both). **Hold 5 seconds** = remove the page password (white).
+- **BOOT button** on the board: **1 click** = ink and paper left, shown on the board's light. The ink count is a color held for 2 seconds, then blinks: the color is the tens (red = under 10, orange = 10s, yellow = 20s, green = 30s, cyan = 40s, blue = 50s, purple = 60 or more) and each blink is one more. So orange then 4 blinks = 14. Ink comes first; a fast red flicker means none left. Then two white flashes, then paper: green = 5 sheets or more, purple = under 5, a fast purple flicker = none. **2 clicks** = corner text on/off (green for on, red for off). Which printer photos go to is only changed on the bridge's page, never by the button. **Hold 5 seconds** = remove the page password (white).
 - **Touchscreen:** **Website** button in Settings.
 
 ## Touchscreen (optional)
