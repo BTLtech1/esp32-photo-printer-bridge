@@ -38,6 +38,7 @@
 #include <vector>
 #include <deque>
 #include <algorithm>
+#include <atomic>
 #include <FFat.h>               // photos waiting to print survive a power loss
 #include <Update.h>             // firmware updates over Wi-Fi
 #include <HTTPUpdate.h>
@@ -57,7 +58,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.12"
+#define FW_VERSION    "0.10.13"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -144,6 +145,17 @@ String labelHostName;
 volatile bool labelOk = false;     // the chosen label bridge is on the network right now
 String labelSeen;                  // a label bridge seen on the network that has not been chosen
 IPAddress labelSeenIP;
+// pass-through printing from a computer (see relayTask)
+#define RELAY_PORT     631
+#define RELAY_BUF      4096
+#define RELAY_IDLE_MS  30000        // a silent connection is closed, so it can't keep the printer to itself
+#define RELAY_MAX      2            // few at a time, so the camera and the page always have connections to spare
+bool relayOn = true;
+WiFiServer relayServer(RELAY_PORT);
+static std::atomic<int> relayActive{0};
+
+// Watches what the computer sends (without changing it) to spot print jobs, so the ink and paper counts stay right.
+struct RelayScan { uint8_t st = 0, m = 0, bn = 0; bool chunked = false; uint16_t hn = 0; int jobs = 0; char hdr[640]; uint8_t body[28]; };
 int    colWarm   = 0;        // -5 (cooler) .. +5 (warmer): the SELPHY's prints lean yellow, so cooler helps
 int    colCon    = 0;        // 0..3 contrast
 int    colSat    = 0;        // 0..3 color (saturation)
@@ -3163,6 +3175,21 @@ static void handleRoot() {
        "b.disabled=false;"
        "o.textContent=ok+' photo'+(ok==1?'':'s')+' sent to the printer'+(c>1?', '+c+' copies each':'')+'.'+(skip.length?' Skipped: '+skip.join(', ')+'.':'')}</script></div>";
 
+  // Pass-through: the computer's own Print button
+  {
+    String host = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : AP_IP.toString();
+    String url = "http://" + host + ":" + String(RELAY_PORT) + "/" + printerPath;
+    h += "<div class=card><details><summary>Print from a computer's own Print button</summary>"
+         "<div class=mut>The bridge can pass a computer's print jobs straight to the SELPHY, so the printer can stay on the bridge's Wi-Fi all the time. "
+         "Add it once in Windows: Settings, Bluetooth &amp; devices, Printers &amp; scanners, Add device, then <b>Add manually</b>, "
+         "<b>Add a printer using an IP address or hostname</b>, device type <b>IPP Device</b>, and this as the address:</div>"
+         "<p><b>" + esc(url) + "</b></p>"
+         "<div class=mut>Works while the printer is connected to the bridge over Wi-Fi (not the USB cable). The ink and paper counts include these prints.</div>"
+         "<form method=post action=/relay><label><input type=checkbox name=relay";
+    if (relayOn) h += " checked";
+    h += "> Let computers on the Wi-Fi print through the bridge</label><button>Save</button></form></details></div>";
+  }
+
   h += "<div class=card><details><summary>Camera network (the bridge's own Wi-Fi)</summary><form method=post action=/apsettings>"
        "<label><input type=checkbox name=apon";
   if (apOn) h += " checked";
@@ -3651,6 +3678,109 @@ static void handlePreviewDone() {
   free(upBuf); upBuf = nullptr; upLen = 0;
 }
 
+// =============================================================== pass-through: a computer prints to the SELPHY through the bridge
+// The SELPHY stays on the bridge's own Wi-Fi for the field; at home a computer on the home Wi-Fi can't
+// reach it there. So the bridge listens on the printing port (631) and passes everything straight
+// through to the printer, both ways, unchanged. To the computer the bridge looks like the printer.
+// Nothing here runs unless a computer connects, so it costs nothing in the field.
+static void relayScan(RelayScan& s, const uint8_t* p, size_t n) {
+  static const char POST[] = "POST /";
+  for (size_t i = 0; i < n; i++) {
+    uint8_t c = p[i];
+    if (s.st == 0) {                                     // looking for the start of a request
+      if (c == (uint8_t)POST[s.m]) { if (++s.m == 6) { s.st = 1; s.hn = 0; s.m = 0; } }
+      else s.m = (c == 'P') ? 1 : 0;
+    } else if (s.st == 1) {                              // its headers
+      if (s.hn >= sizeof(s.hdr) - 1) { s.st = 0; continue; }
+      s.hdr[s.hn++] = (char)c;
+      if (s.hn >= 4 && memcmp(s.hdr + s.hn - 4, "\r\n\r\n", 4) == 0) {
+        s.hdr[s.hn] = 0;
+        for (char* q = s.hdr; *q; q++) *q = (char)tolower((unsigned char)*q);
+        s.chunked = strstr(s.hdr, "chunked") != nullptr;
+        s.st = 2; s.bn = 0;
+      }
+    } else {                                             // the first bytes of what follows: the IPP operation
+      s.body[s.bn++] = c;
+      const uint8_t* b = s.body; int len = s.bn;
+      if (s.chunked) {                                   // skip the chunk-size line
+        int k = -1;
+        for (int j = 0; j + 1 < s.bn; j++) if (s.body[j] == '\r' && s.body[j + 1] == '\n') { k = j + 2; break; }
+        if (k < 0) { if (s.bn >= sizeof(s.body)) s.st = 0; continue; }
+        b = s.body + k; len = s.bn - k;
+      }
+      if (len >= 4) {
+        uint16_t op = (uint16_t)(b[2] << 8 | b[3]);
+        if ((b[0] == 1 || b[0] == 2) && (op == 0x0002 || op == 0x0006)) s.jobs++;   // Print-Job or Send-Document
+        s.st = 0;
+      } else if (s.bn >= sizeof(s.body)) s.st = 0;
+    }
+  }
+}
+
+static void relayTask(void* arg) {
+  WiFiClient* pc = (WiFiClient*)arg;
+  WiFiClient pr;
+  IPAddress ip; uint16_t port;
+  xSemaphoreTake(dataMtx, portMAX_DELAY); ip = printerIP; port = printerPort; xSemaphoreGive(dataMtx);
+  uint8_t* buf = (uint8_t*)malloc(RELAY_BUF);
+  RelayScan* sc = new RelayScan();
+  static uint32_t lastWhy = 0;
+  const char* why = nullptr;
+  if (!buf || !sc) why = "the bridge is short of memory";
+  else if (usbIppReady()) why = "the printer is on the USB cable, and pass-through only works with the printer on Wi-Fi";
+  else if (!printerFound) why = "no printer is connected to the bridge right now";
+  else if (!netConnect(pr, ip, port, 4000)) why = "the printer didn't answer";
+  if (why) {
+    pc->print("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    if (lastWhy == 0 || millis() - lastWhy > 60000) { lastWhy = millis(); blog("A computer tried to print through the bridge, but %s", why); }
+  } else {
+    pc->setNoDelay(true); pr.setNoDelay(true);
+    size_t up = 0, down = 0; uint32_t last = millis(); bool ok = true; int counted = 0;
+    while (ok) {
+      bool moved = false;
+      int n = pc->available();
+      if (n > 0) {
+        n = pc->read(buf, n > RELAY_BUF ? RELAY_BUF : n);
+        if (n > 0) {
+          relayScan(*sc, buf, n);
+          while (counted < sc->jobs) { counted++; countPrint(); }
+          ok = writeAll(pr, buf, n); up += n; moved = true;
+        }
+      }
+      n = ok ? pr.available() : 0;
+      if (n > 0) {
+        n = pr.read(buf, n > RELAY_BUF ? RELAY_BUF : n);
+        if (n > 0) { ok = writeAll(*pc, buf, n); down += n; moved = true; }
+      }
+      if (moved) { last = millis(); continue; }
+      if ((!pc->connected() || !pr.connected()) && !pc->available() && !pr.available()) break;
+      if (millis() - last > RELAY_IDLE_MS) break;
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    if (counted) blog("A computer printed through the bridge: %d job%s, %s sent to the printer", counted, counted == 1 ? "" : "s", fmtSize(up).c_str());
+  }
+  pr.stop(); pc->stop();
+  delete pc; delete sc; free(buf);
+  relayActive--;
+  vTaskDelete(nullptr);
+}
+
+// Called from loop(): hands each new connection to its own small task.
+static void serviceRelay() {
+  WiFiClient c = relayServer.accept();
+  if (!c) return;
+  if (!relayOn || relayActive >= RELAY_MAX) { c.stop(); return; }
+  WiFiClient* pc = new WiFiClient(c);
+  relayActive++;
+  if (xTaskCreatePinnedToCore(relayTask, "relay", 6144, pc, 1, nullptr, 1) != pdPASS) { relayActive--; pc->stop(); delete pc; }
+}
+
+static void handleRelaySetting() {
+  relayOn = server.hasArg("relay"); prefs.putBool("relay", relayOn);
+  blog("Printing from a computer through the bridge: %s", relayOn ? "on" : "off");
+  redirectHome();
+}
+
 static void startAccessPoint() {
   if (!apOn) { WiFi.softAPdisconnect(true); return; }
   WiFi.softAPConfig(AP_IP, AP_IP, IPAddress(255, 255, 255, 0));
@@ -3837,7 +3967,7 @@ void setup() {
 
   prefs.begin("btlphoto", false);
   printMode = prefs.getInt("mode", 0);
-  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelPick = prefs.getString("lpick", "");
+  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelPick = prefs.getString("lpick", ""); relayOn = prefs.getBool("relay", true);
   minRating = prefs.getInt("minr", 3);
   shrinkOn = prefs.getBool("shrink", true);
   skipResend = prefs.getBool("skipre", true);
@@ -3937,6 +4067,7 @@ void setup() {
   MDNS.begin(hostName.c_str());
   MDNS.addService("http", "tcp", 80);
   ftpCtl.begin();
+  relayServer.begin();
   camData.listen(FTP_PASV_PORT);
 
   server.on("/", HTTP_GET, []() { if (authOrAsk()) handleRoot(); });
@@ -3945,6 +4076,7 @@ void setup() {
   server.on("/cassette", HTTP_POST, []() { if (authOrAsk()) handleCassette(); });
   server.on("/labelsettings", HTTP_POST, []() { if (authOrAsk()) handleLabelSettings(); });
   server.on("/labelpick", HTTP_POST, []() { if (authOrAsk()) handleLabelPick(); });
+  server.on("/relay", HTTP_POST, []() { if (authOrAsk()) handleRelaySetting(); });
   server.on("/labeltest", HTTP_POST, []() { if (authOrAsk()) handleLabelTest(); });
   server.on("/paper", HTTP_POST, []() { if (authOrAsk()) handlePaper(); });
   server.on("/screencal", HTTP_POST, []() { if (!authOrAsk()) return; screenRecalibrate(); blog("Screen: touch setup started - tap the crosses on the screen"); redirectHome(); });
@@ -3993,6 +4125,7 @@ void setup() {
 void loop() {
   serviceImprov();
   server.handleClient();
+  serviceRelay();
   if (saveScaleFill) { saveScaleFill = false; prefs.putBool("pscale", scaleFill); }
   if (saveDest) { saveDest = false; prefs.putInt("dest", defaultDest); }
   if (saveWm) { saveWm = false; prefs.putBool("wm", wmOn); blog("Corner text %s", wmOn ? "on" : "off"); }
