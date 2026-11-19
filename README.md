@@ -99,6 +99,7 @@ Turn on **Put this in the corner of prints** in Print settings and type your web
 
 Turn it on and off without the page:
 
+- **Print from a computer or phone**: the **Print photos from this device** card on the bridge's page takes one or more JPEGs and a number of copies, and prints them with the same settings as camera photos.
 - **BOOT button** on the board: **1 click** = ink and paper left, shown on the board's light. The ink count is a color held for 2 seconds, then blinks: the color is the tens (red = under 10, orange = 10s, yellow = 20s, green = 30s, cyan = 40s, blue = 50s, purple = 60 or more) and each blink is one more. So orange then 4 blinks = 14. Ink comes first; a fast red flicker means none left. Then two white flashes, then paper: green = 5 sheets or more, purple = under 5, a fast purple flicker = none. **2 clicks** = corner text on/off (green for on, red for off). Which printer photos go to is only changed on the bridge's page, never by the button. **Hold 5 seconds** = remove the page password (white).
 - **Touchscreen:** **Website** button in Settings.
 

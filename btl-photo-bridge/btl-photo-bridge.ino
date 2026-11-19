@@ -57,7 +57,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.11"
+#define FW_VERSION    "0.10.12"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -3145,13 +3145,23 @@ static void handleRoot() {
        "<tr><td>FTP transfer settings</td><td>Automatic transfer: Disable<br>Transfer with SET: Enable<br>RAW+JPEG: send JPEG only</td></tr>"
        "</table></div>";
 
-  h += "<div class=card><h2>Test print</h2><form method=post action=/testprint enctype=multipart/form-data "
-       "onsubmit=\"var f=this.f.files[0],m=" + String((unsigned long)testPrintMax()) + ",o=document.getElementById('tpm');"
-       "if(!f){o.textContent='Choose a JPEG first.';return false}"
-       "if(f.size>m){o.textContent='That file is '+(f.size/1048576).toFixed(1)+' MB; this box takes up to '+(m/1048576).toFixed(1)+' MB. Full-size camera photos: send them from the camera with SET instead.';return false}"
-       "o.textContent='Sending and resizing... the page comes back when it is queued.';\">"
-       "<input type=file name=f accept='image/jpeg'> <button>Print this JPEG</button></form>"
-       "<div id=tpm class=mut style='margin-top:6px'>Up to " + fmtSize(testPrintMax()) + ". Full-size camera photos are bigger than that: send those from the camera.</div></div>";
+  // Print photos from a computer or phone: files go up one at a time, so several can be chosen at once.
+  h += "<div class=card><h2>Print photos from this device</h2>"
+       "<input type=file id=pf accept='image/jpeg' multiple> "
+       "<label style='display:inline'>Copies of each <input id=pc type=number min=1 max=10 value=1 style='width:4em'></label> "
+       "<button id=pb type=button onclick='btlPrint()'>Print</button>"
+       "<div id=tpm class=mut style='margin-top:6px'>JPEG photos, up to " + fmtSize(testPrintMax()) + " each. Full-size camera photos are bigger than that: send those from the camera.</div>"
+       "<script>async function btlPrint(){var fs=document.getElementById('pf').files,o=document.getElementById('tpm'),b=document.getElementById('pb'),"
+       "m=" + String((unsigned long)testPrintMax()) + ",c=document.getElementById('pc').value||1,ok=0,skip=[];"
+       "if(!fs.length){o.textContent='Choose one or more JPEG photos first.';return}"
+       "b.disabled=true;"
+       "for(var i=0;i<fs.length;i++){var f=fs[i];"
+       "if(f.size>m){skip.push(f.name+' (too big)');continue}"
+       "o.textContent='Sending '+(i+1)+' of '+fs.length+': '+f.name+'...';"
+       "var d=new FormData();d.append('copies',c);d.append('f',f);"
+       "try{var r=await fetch('/testprint',{method:'POST',body:d});if(r.ok)ok++;else skip.push(f.name+' (not accepted)')}catch(e){skip.push(f.name+' (connection lost)')}}"
+       "b.disabled=false;"
+       "o.textContent=ok+' photo'+(ok==1?'':'s')+' sent to the printer'+(c>1?', '+c+' copies each':'')+'.'+(skip.length?' Skipped: '+skip.join(', ')+'.':'')}</script></div>";
 
   h += "<div class=card><details><summary>Camera network (the bridge's own Wi-Fi)</summary><form method=post action=/apsettings>"
        "<label><input type=checkbox name=apon";
@@ -3600,7 +3610,7 @@ static void handleTestUpload() {
     if (upFail || !upLen) {
       if (upBuf) free(upBuf);
       upBuf = nullptr; upLen = 0;
-      blog("Test print: that file is too big for the bridge's memory (it takes up to %s here). Send it from the camera instead - that path streams.", fmtSize(testPrintMax()).c_str());
+      blog("Print from the page: that file is too big for the bridge's memory (it takes up to %s here). Send it from the camera instead - that path streams.", fmtSize(testPrintMax()).c_str());
     }
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     if (upBuf) free(upBuf);
@@ -3612,11 +3622,22 @@ static void handleTestPrintDone() {
   if (upBuf && upLen) {
     String info;
     bool shrunk = shrinkBuffer(upBuf, upLen, info);
-    String nm = upName.length() ? upName : String("test.jpg");
+    String nm = upName.length() ? upName : String("photo.jpg");
+    int copies = constrain((int)server.arg("copies").toInt(), 1, 10);
+    int made = 1;
+    for (int i = 1; i < copies; i++) {                    // extra copies each get their own buffer (the queue frees them one by one)
+      uint8_t* dup = (uint8_t*)bigAlloc(upLen);
+      if (!dup) break;
+      memcpy(dup, upBuf, upLen);
+      enqueueJob(dup, upLen, nm, -1);
+      made++;
+    }
     enqueueJob(upBuf, upLen, nm, -1);
-    blog("Test print queued: %s (%s)", nm.c_str(), shrunk ? info.c_str() : fmtSize(upLen).c_str());
+    if (made > 1) blog("Print from the page queued: %s x %d (%s)", nm.c_str(), made, shrunk ? info.c_str() : fmtSize(upLen).c_str());
+    else blog("Print from the page queued: %s (%s)%s", nm.c_str(), shrunk ? info.c_str() : fmtSize(upLen).c_str(), copies > 1 ? " - not enough memory for the extra copies" : "");
     upBuf = nullptr; upLen = 0;
-  }
+    server.send(200, "text/plain", "queued"); return;
+  } else if (server.method() == HTTP_POST) { server.send(413, "text/plain", "not accepted"); return; }
   redirectHome();
 }
 
