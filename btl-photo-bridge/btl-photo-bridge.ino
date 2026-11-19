@@ -58,7 +58,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.13"
+#define FW_VERSION    "0.10.14"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -147,7 +147,7 @@ String labelSeen;                  // a label bridge seen on the network that ha
 IPAddress labelSeenIP;
 // pass-through printing from a computer (see relayTask)
 #define RELAY_PORT     631
-#define RELAY_BUF      4096
+#define RELAY_BUF      16384
 #define RELAY_IDLE_MS  30000        // a silent connection is closed, so it can't keep the printer to itself
 #define RELAY_MAX      2            // few at a time, so the camera and the page always have connections to spare
 bool relayOn = true;
@@ -155,7 +155,7 @@ WiFiServer relayServer(RELAY_PORT);
 static std::atomic<int> relayActive{0};
 
 // Watches what the computer sends (without changing it) to spot print jobs, so the ink and paper counts stay right.
-struct RelayScan { uint8_t st = 0, m = 0, bn = 0; bool chunked = false; uint16_t hn = 0; int jobs = 0; char hdr[640]; uint8_t body[28]; };
+struct RelayScan { uint8_t st = 0, m = 0, bn = 0; bool chunked = false; uint16_t hn = 0; int jobs = 0; char hdr[640]; uint8_t body[28]; uint16_t ops[8]; uint8_t nops = 0; uint16_t reqs = 0; char first[96]; };
 int    colWarm   = 0;        // -5 (cooler) .. +5 (warmer): the SELPHY's prints lean yellow, so cooler helps
 int    colCon    = 0;        // 0..3 contrast
 int    colSat    = 0;        // 0..3 color (saturation)
@@ -3695,6 +3695,7 @@ static void relayScan(RelayScan& s, const uint8_t* p, size_t n) {
       s.hdr[s.hn++] = (char)c;
       if (s.hn >= 4 && memcmp(s.hdr + s.hn - 4, "\r\n\r\n", 4) == 0) {
         s.hdr[s.hn] = 0;
+        if (!s.reqs++) { size_t k = 0; while (k < sizeof(s.first) - 1 && s.hdr[k] && s.hdr[k] != '\r') { s.first[k] = s.hdr[k]; k++; } s.first[k] = 0; }
         for (char* q = s.hdr; *q; q++) *q = (char)tolower((unsigned char)*q);
         s.chunked = strstr(s.hdr, "chunked") != nullptr;
         s.st = 2; s.bn = 0;
@@ -3711,6 +3712,7 @@ static void relayScan(RelayScan& s, const uint8_t* p, size_t n) {
       if (len >= 4) {
         uint16_t op = (uint16_t)(b[2] << 8 | b[3]);
         if ((b[0] == 1 || b[0] == 2) && (op == 0x0002 || op == 0x0006)) s.jobs++;   // Print-Job or Send-Document
+        if (s.nops < 8) s.ops[s.nops++] = op;
         s.st = 0;
       } else if (s.bn >= sizeof(s.body)) s.st = 0;
     }
@@ -3730,12 +3732,14 @@ static void relayTask(void* arg) {
   else if (usbIppReady()) why = "the printer is on the USB cable, and pass-through only works with the printer on Wi-Fi";
   else if (!printerFound) why = "no printer is connected to the bridge right now";
   else if (!netConnect(pr, ip, port, 4000)) why = "the printer didn't answer";
+  if (sc) sc->first[0] = 0;
   if (why) {
     pc->print("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     if (lastWhy == 0 || millis() - lastWhy > 60000) { lastWhy = millis(); blog("A computer tried to print through the bridge, but %s", why); }
   } else {
     pc->setNoDelay(true); pr.setNoDelay(true);
-    size_t up = 0, down = 0; uint32_t last = millis(); bool ok = true; int counted = 0;
+    size_t up = 0, down = 0; uint32_t last = millis(), began = last; bool ok = true; int counted = 0;
+    char reply[40] = ""; const char* ended = "closed";
     while (ok) {
       bool moved = false;
       int n = pc->available();
@@ -3750,14 +3754,24 @@ static void relayTask(void* arg) {
       n = ok ? pr.available() : 0;
       if (n > 0) {
         n = pr.read(buf, n > RELAY_BUF ? RELAY_BUF : n);
-        if (n > 0) { ok = writeAll(*pc, buf, n); down += n; moved = true; }
+        if (n > 0) {
+          if (!down) { int k = 0; while (k < n && k < 39 && buf[k] != '\r') { reply[k] = (char)buf[k]; k++; } reply[k] = 0; }
+          ok = writeAll(*pc, buf, n); down += n; moved = true;
+        }
       }
       if (moved) { last = millis(); continue; }
       if ((!pc->connected() || !pr.connected()) && !pc->available() && !pr.available()) break;
-      if (millis() - last > RELAY_IDLE_MS) break;
+      if (millis() - last > RELAY_IDLE_MS) { ended = "went quiet"; break; }
       vTaskDelay(pdMS_TO_TICKS(2));
     }
-    if (counted) blog("A computer printed through the bridge: %d job%s, %s sent to the printer", counted, counted == 1 ? "" : "s", fmtSize(up).c_str());
+    if (!ok) ended = "a send failed";
+    {                                                     // one line per connection while this is new, to see what the computer does
+      char opsTxt[64] = ""; size_t o = 0;
+      for (int i = 0; i < sc->nops && o < sizeof(opsTxt) - 8; i++) o += snprintf(opsTxt + o, sizeof(opsTxt) - o, "%s%04X", i ? " " : "", sc->ops[i]);
+      blog("Pass-through: computer %s asked for '%s' (%u requests), operations [%s], sent %s; printer answered '%s' with %s; %.1f s, %s",
+           pc->remoteIP().toString().c_str(), sc->first[0] ? sc->first : "(nothing)", (unsigned)sc->reqs, opsTxt, fmtSize(up).c_str(), reply[0] ? reply : "(nothing)", fmtSize(down).c_str(), (millis() - began) / 1000.0, ended);
+    }
+    if (counted) blog("A computer printed through the bridge: %d job%s, %s sent to the printer in %.0f s", counted, counted == 1 ? "" : "s", fmtSize(up).c_str(), (millis() - began) / 1000.0);
   }
   pr.stop(); pc->stop();
   delete pc; delete sc; free(buf);
