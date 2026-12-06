@@ -58,7 +58,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.15"
+#define FW_VERSION    "0.10.16"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -124,6 +124,7 @@ uint32_t nextJobId = 1;
 std::vector<uint32_t> jobFilesToDelete;  // printed photos whose saved copies loop() removes
 SemaphoreHandle_t persistMtx = nullptr;  // held while a waiting photo is being written to flash
 String latestVersion = "";         // newest version on the install page, once checked
+bool fwCardOpen = false, updCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
 volatile bool otaRequested = false;
 bool haveHomeWifi = false;         // a home Wi-Fi is saved
 static uint32_t staNext = 0, staTryUntil = 0; static bool staEver = false;   // our own, gentle reconnecting (see loop)
@@ -2990,6 +2991,9 @@ static void handleRoot() {
   if (apOn) { int n = WiFi.softAPgetStationNum();
     h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString() + " (" + String(n) + (n == 1 ? " device" : " devices") + " connected)"; }
   h += " &middot; home Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
+  if (latestVersion.length() && newerThan(latestVersion, FW_VERSION))      // a newer version was found: say so where it's seen
+    h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span><b>Update available:</b> " + esc(latestVersion) +
+         " (this bridge has " FW_VERSION ")</span><form method=post action=/onlineupdate style='margin:0'><button>Install " + esc(latestVersion) + "</button></form></div>";
 
   if (apOn && apPass == "printphoto" && ftpPass == "print")
     h += "<div class='card warn'>Still using the default passwords (<b>printphoto</b> for " + esc(apSsid) + ", <b>print</b> for the camera login), "
@@ -3212,11 +3216,13 @@ static void handleRoot() {
        "to remove it. The screen and BOOT button still work without it.</div></form></details></div>";
 
   // Firmware update over Wi-Fi
-  h += "<div class=card><details><summary>Update firmware (v" FW_VERSION ")</summary>"
+  bool openFw = fwCardOpen; fwCardOpen = false;           // open once, right after a check
+  h += "<div class=card id=fw><details" + String(openFw ? " open" : "") + "><summary>Update firmware (v" FW_VERSION ")</summary>"
        "<form method=post action=/checkupdate style='display:inline'><button>Check for update</button></form> ";
   if (latestVersion.length() && newerThan(latestVersion, FW_VERSION))
     h += "<form method=post action=/onlineupdate style='display:inline'><button>Install " + esc(latestVersion) + "</button></form>";
   else if (latestVersion.length()) h += "<span class=mut>Up to date.</span>";
+  else if (updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
   h += "<div class=mut style='margin:6px 0 10px'>Needs home Wi-Fi with internet. Settings, counters and waiting photos are kept.</div>"
        "<form method=post action=/update enctype=multipart/form-data onsubmit='return upFw(this)'>"
        "<label>Or upload the firmware file <input type=file name=f accept='.bin'></label><button id=fwb>Upload and install</button>"
@@ -3412,8 +3418,9 @@ static bool newerThan(const String& a, const String& b) {    // "1.2.10" > "1.2.
   return false;
 }
 
+static void redirectToFw() { fwCardOpen = true; server.sendHeader("Location", "/#fw"); server.send(303); }
 static void handleCheckUpdate() {
-  if (WiFi.status() != WL_CONNECTED) { blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectHome(); return; }
+  if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
   NetworkClientSecure c;
   c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
   HTTPClient http;
@@ -3424,11 +3431,11 @@ static void handleCheckUpdate() {
     if (i >= 0) { i += 11; v = body.substring(i, body.indexOf('"', i)); }
   }
   http.end();
-  if (!v.length()) { blog("Update check failed: couldn't reach the install page"); redirectHome(); return; }
-  latestVersion = v;
+  if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page"); redirectToFw(); return; }
+  latestVersion = v; updCheckFailed = false;
   if (newerThan(v, FW_VERSION)) blog("Update available: %s (this bridge has %s)", v.c_str(), FW_VERSION);
   else blog("Up to date (%s)", FW_VERSION);
-  redirectHome();
+  redirectToFw();
 }
 
 static void handleOnlineUpdate() {
