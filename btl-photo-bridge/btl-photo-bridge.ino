@@ -58,7 +58,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.14"
+#define FW_VERSION    "0.10.15"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -149,10 +149,12 @@ IPAddress labelSeenIP;
 #define RELAY_PORT     631
 #define RELAY_BUF      16384
 #define RELAY_IDLE_MS  30000        // a silent connection is closed, so it can't keep the printer to itself
-#define RELAY_MAX      2            // few at a time, so the camera and the page always have connections to spare
+#define RELAY_MAX      4            // Windows opens several at once while printing (job, status checks, print dialog)
+#define RELAY_MAX_LIFE 600000       // no single connection lasts longer than 10 minutes, whatever happens
 bool relayOn = true;
 WiFiServer relayServer(RELAY_PORT);
 static std::atomic<int> relayActive{0};
+static volatile uint32_t relayStart[RELAY_MAX];      // when each open pass-through connection began (0 = free)
 
 // Watches what the computer sends (without changing it) to spot print jobs, so the ink and paper counts stay right.
 struct RelayScan { uint8_t st = 0, m = 0, bn = 0; bool chunked = false; uint16_t hn = 0; int jobs = 0; char hdr[640]; uint8_t body[28]; uint16_t ops[8]; uint8_t nops = 0; uint16_t reqs = 0; char first[96]; };
@@ -3719,8 +3721,10 @@ static void relayScan(RelayScan& s, const uint8_t* p, size_t n) {
   }
 }
 
+struct RelayArg { WiFiClient* pc; int slot; };
 static void relayTask(void* arg) {
-  WiFiClient* pc = (WiFiClient*)arg;
+  RelayArg* ra = (RelayArg*)arg;
+  WiFiClient* pc = ra->pc; int slot = ra->slot; delete ra;
   WiFiClient pr;
   IPAddress ip; uint16_t port;
   xSemaphoreTake(dataMtx, portMAX_DELAY); ip = printerIP; port = printerPort; xSemaphoreGive(dataMtx);
@@ -3762,6 +3766,7 @@ static void relayTask(void* arg) {
       if (moved) { last = millis(); continue; }
       if ((!pc->connected() || !pr.connected()) && !pc->available() && !pr.available()) break;
       if (millis() - last > RELAY_IDLE_MS) { ended = "went quiet"; break; }
+      if (millis() - began > RELAY_MAX_LIFE) { ended = "ran too long"; break; }
       vTaskDelay(pdMS_TO_TICKS(2));
     }
     if (!ok) ended = "a send failed";
@@ -3775,6 +3780,7 @@ static void relayTask(void* arg) {
   }
   pr.stop(); pc->stop();
   delete pc; delete sc; free(buf);
+  relayStart[slot] = 0;
   relayActive--;
   vTaskDelete(nullptr);
 }
@@ -3783,10 +3789,26 @@ static void relayTask(void* arg) {
 static void serviceRelay() {
   WiFiClient c = relayServer.accept();
   if (!c) return;
-  if (!relayOn || relayActive >= RELAY_MAX) { c.stop(); return; }
+  if (!relayOn) { c.stop(); return; }
+  int slot = -1;
+  for (int i = 0; i < RELAY_MAX; i++) if (!relayStart[i]) { slot = i; break; }
+  if (slot < 0) {
+    static uint32_t lastSaid = 0;
+    if (!lastSaid || millis() - lastSaid > 60000) {
+      lastSaid = millis(); uint32_t oldest = 0;
+      for (int i = 0; i < RELAY_MAX; i++) if (relayStart[i] && millis() - relayStart[i] > oldest) oldest = millis() - relayStart[i];
+      blog("Pass-through: turned a computer away - %d connections already open, the oldest for %lu s", RELAY_MAX, (unsigned long)(oldest / 1000));
+    }
+    c.stop(); return;
+  }
   WiFiClient* pc = new WiFiClient(c);
+  relayStart[slot] = millis() | 1;
   relayActive++;
-  if (xTaskCreatePinnedToCore(relayTask, "relay", 6144, pc, 1, nullptr, 1) != pdPASS) { relayActive--; pc->stop(); delete pc; }
+  RelayArg* ra = new RelayArg{ pc, slot };
+  if (xTaskCreatePinnedToCore(relayTask, "relay", 6144, ra, 1, nullptr, 1) != pdPASS) {
+    relayActive--; relayStart[slot] = 0; pc->stop(); delete pc; delete ra;
+    blog("Pass-through: couldn't start a connection (low memory)");
+  }
 }
 
 static void handleRelaySetting() {
