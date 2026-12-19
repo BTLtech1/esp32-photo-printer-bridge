@@ -57,8 +57,9 @@
 #include "btl_oled.h"         // optional small OLED
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
+#include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.16"
+#define FW_VERSION    "0.10.17-test1"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -2991,7 +2992,11 @@ static void handleRoot() {
   if (apOn) { int n = WiFi.softAPgetStationNum();
     h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString() + " (" + String(n) + (n == 1 ? " device" : " devices") + " connected)"; }
   h += " &middot; home Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
-  if (latestVersion.length() && newerThan(latestVersion, FW_VERSION))      // a newer version was found: say so where it's seen
+  if (isTestBuild())                                                      // a test build: say so, and offer the way back
+    h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span><b>Test version " FW_VERSION ".</b> "
+         + String(latestVersion.length() ? "The released version is " + esc(latestVersion) + "." : "Press Check for update (Update firmware, below) to see the released version.") + "</span>"
+         + String(latestVersion.length() ? "<form method=post action=/onlineupdate style='margin:0'><button>Go back to " + esc(latestVersion) + "</button></form>" : "") + "</div>";
+  else if (updateOffered())                                               // a newer version was found: say so where it's seen
     h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span><b>Update available:</b> " + esc(latestVersion) +
          " (this bridge has " FW_VERSION ")</span><form method=post action=/onlineupdate style='margin:0'><button>Install " + esc(latestVersion) + "</button></form></div>";
 
@@ -3219,8 +3224,8 @@ static void handleRoot() {
   bool openFw = fwCardOpen; fwCardOpen = false;           // open once, right after a check
   h += "<div class=card id=fw><details" + String(openFw ? " open" : "") + "><summary>Update firmware (v" FW_VERSION ")</summary>"
        "<form method=post action=/checkupdate style='display:inline'><button>Check for update</button></form> ";
-  if (latestVersion.length() && newerThan(latestVersion, FW_VERSION))
-    h += "<form method=post action=/onlineupdate style='display:inline'><button>Install " + esc(latestVersion) + "</button></form>";
+  if (updateOffered())
+    h += "<form method=post action=/onlineupdate style='display:inline'><button>" + String(newerThan(latestVersion, FW_VERSION) ? "Install " : "Go back to ") + esc(latestVersion) + "</button></form>";
   else if (latestVersion.length()) h += "<span class=mut>Up to date.</span>";
   else if (updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
   h += "<div class=mut style='margin:6px 0 10px'>Needs home Wi-Fi with internet. Settings, counters and waiting photos are kept.</div>"
@@ -3418,6 +3423,10 @@ static bool newerThan(const String& a, const String& b) {    // "1.2.10" > "1.2.
   return false;
 }
 
+// A test build ("0.10.17-test1") always offers the released version, so it can go back to it.
+static bool isTestBuild() { return strchr(FW_VERSION, '-') != nullptr; }
+static bool updateOffered() { return latestVersion.length() && (newerThan(latestVersion, FW_VERSION) || isTestBuild()); }
+
 static void redirectToFw() { fwCardOpen = true; server.sendHeader("Location", "/#fw"); server.send(303); }
 static void handleCheckUpdate() {
   if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
@@ -3434,12 +3443,13 @@ static void handleCheckUpdate() {
   if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page"); redirectToFw(); return; }
   latestVersion = v; updCheckFailed = false;
   if (newerThan(v, FW_VERSION)) blog("Update available: %s (this bridge has %s)", v.c_str(), FW_VERSION);
+  else if (isTestBuild()) blog("Released version: %s (this bridge has the test version %s)", v.c_str(), FW_VERSION);
   else blog("Up to date (%s)", FW_VERSION);
   redirectToFw();
 }
 
 static void handleOnlineUpdate() {
-  if (!latestVersion.length() || !newerThan(latestVersion, FW_VERSION)) { redirectHome(); return; }
+  if (!updateOffered()) { redirectHome(); return; }
   String h = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Updating</title>";
   h += PAGE_STYLE;
   h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=card><h2>Updating to " + esc(latestVersion) + "</h2>"
@@ -3729,6 +3739,8 @@ static void relayScan(RelayScan& s, const uint8_t* p, size_t n) {
 }
 
 struct RelayArg { WiFiClient* pc; int slot; };
+static bool relaySink(void* ctx, const uint8_t* p, size_t n) { return writeAll(*(WiFiClient*)ctx, p, n); }
+static bool relayAddrSaid = false;                  // the printer's own address and its replacement, logged once
 static void relayTask(void* arg) {
   RelayArg* ra = (RelayArg*)arg;
   WiFiClient* pc = ra->pc; int slot = ra->slot; delete ra;
@@ -3751,6 +3763,10 @@ static void relayTask(void* arg) {
     pc->setNoDelay(true); pr.setNoDelay(true);
     size_t up = 0, down = 0; uint32_t last = millis(), began = last; bool ok = true; int counted = 0;
     char reply[40] = ""; const char* ended = "closed";
+    // The printer's answers name its own address on the bridge's network, which the computer can't
+    // reach: show the computer the bridge's address instead, so the photo comes back through the bridge.
+    String mac = WiFi.macAddress(); mac.replace(":", ""); mac.toLowerCase();
+    RelayAnswers* ans = new RelayAnswers(std::string(pc->localIP().toString().c_str()), RELAY_PORT, std::string(mac.c_str()));
     while (ok) {
       bool moved = false;
       int n = pc->available();
@@ -3767,7 +3783,7 @@ static void relayTask(void* arg) {
         n = pr.read(buf, n > RELAY_BUF ? RELAY_BUF : n);
         if (n > 0) {
           if (!down) { int k = 0; while (k < n && k < 39 && buf[k] != '\r') { reply[k] = (char)buf[k]; k++; } reply[k] = 0; }
-          ok = writeAll(*pc, buf, n); down += n; moved = true;
+          ok = ans ? ans->feed(buf, n, relaySink, pc) : writeAll(*pc, buf, n); down += n; moved = true;
         }
       }
       if (moved) { last = millis(); continue; }
@@ -3776,13 +3792,20 @@ static void relayTask(void* arg) {
       if (millis() - began > RELAY_MAX_LIFE) { ended = "ran too long"; break; }
       vTaskDelay(pdMS_TO_TICKS(2));
     }
+    if (ans && ok) ans->finish(relaySink, pc);
     if (!ok) ended = "a send failed";
+    if (ans && !relayAddrSaid && !ans->firstOld.empty()) {
+      relayAddrSaid = true;
+      blog("Pass-through: the printer calls itself %s; computers are shown %s instead", ans->firstOld.c_str(), ans->firstNew.c_str());
+    }
     {                                                     // one line per connection while this is new, to see what the computer does
       char opsTxt[64] = ""; size_t o = 0;
       for (int i = 0; i < sc->nops && o < sizeof(opsTxt) - 8; i++) o += snprintf(opsTxt + o, sizeof(opsTxt) - o, "%s%04X", i ? " " : "", sc->ops[i]);
-      blog("Pass-through: computer %s asked for '%s' (%u requests), operations [%s], sent %s; printer answered '%s' with %s; %.1f s, %s",
-           pc->remoteIP().toString().c_str(), sc->first[0] ? sc->first : "(nothing)", (unsigned)sc->reqs, opsTxt, fmtSize(up).c_str(), reply[0] ? reply : "(nothing)", fmtSize(down).c_str(), (millis() - began) / 1000.0, ended);
+      blog("Pass-through: computer %s asked for '%s' (%u requests), operations [%s], sent %s; printer answered '%s' with %s (%d addresses changed%s); %.1f s, %s",
+           pc->remoteIP().toString().c_str(), sc->first[0] ? sc->first : "(nothing)", (unsigned)sc->reqs, opsTxt, fmtSize(up).c_str(), reply[0] ? reply : "(nothing)", fmtSize(down).c_str(),
+           ans ? ans->rewrites : 0, ans && ans->gaveUp ? ", some passed unchanged" : "", (millis() - began) / 1000.0, ended);
     }
+    delete ans;
     if (counted) blog("A computer printed through the bridge: %d job%s, %s sent to the printer in %.0f s", counted, counted == 1 ? "" : "s", fmtSize(up).c_str(), (millis() - began) / 1000.0);
   }
   pr.stop(); pc->stop();
