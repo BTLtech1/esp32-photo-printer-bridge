@@ -1,8 +1,10 @@
 name: Build firmware and install page
 
+# main = the released version (install page and online updates).
+# beta = the newest test version, published in the site's beta/ folder for bridges with "Get test versions" ticked.
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
   workflow_dispatch:
 
 permissions:
@@ -19,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Install Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -57,6 +61,28 @@ jobs:
           # Version must match FW_VERSION exactly: that's how the installer knows a board is already up to date.
           sed "s/__VERSION__/${FW}/g" web/manifest.json > site/manifest.json
           cat site/manifest.json
+
+      # The test version, if there is one. Bridges only see it when "Get test versions" is ticked.
+      - name: Get the test version
+        id: betasrc
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: beta
+          path: beta-src
+
+      - name: Build the test version
+        if: steps.betasrc.outcome == 'success'
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:CDCOnBoot=default,USBMode=hwcdc,FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB" \
+            --library beta-src/libraries/esp_new_jpeg \
+            --export-binaries --output-dir build-beta beta-src/btl-photo-bridge
+          BFW=$(grep -oP '#define FW_VERSION\s+"\K[^"]+' beta-src/btl-photo-bridge/btl-photo-bridge.ino)
+          mkdir -p site/beta/firmware
+          cp build-beta/btl-photo-bridge.ino.bin "site/beta/firmware/btl-photo-bridge-${BFW}.bin"
+          echo "{\"version\":\"$BFW\"}" > site/beta/version.json
+          cat site/beta/version.json
 
       - uses: actions/upload-pages-artifact@v3
         with:
