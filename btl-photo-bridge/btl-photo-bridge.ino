@@ -59,7 +59,7 @@
 #include "btl_watermark.h"    // website text in the corner of prints
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.17-test2"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.17-test3"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -120,7 +120,8 @@ int    thermTone   = 0;            // -3 lighter .. +3 darker
 int    labelW10    = 40;           // label width, tenths of an inch (receipts: paper's printable width)
 int    labelH10    = 60;           // label length, tenths of an inch
 int    thermDpi    = 203;
-bool   skipResend  = true;         // the camera sends the same photo again within 3 minutes: don't print it twice
+bool   skipResend  = true;         // the camera sends the same photo again within seconds: don't print it twice
+#define RESEND_MS 10000            // a repeat inside this window is a camera re-send; after it, pressing SET again prints again
 bool   autoRefill  = true;         // reset the ink/paper count when the printer said it ran out and works again
 bool   screenForce = false;        // start the screen even if it doesn't answer the ID check
 String pagePass    = "";           // password for the bridge's page (user name "btl"); empty = no password
@@ -476,7 +477,7 @@ static void markRecent(const String& n) {
 static bool sentRecently(const String& n) {
   bool f = false;
   xSemaphoreTake(dataMtx, portMAX_DELAY);
-  for (auto& r : recentPhotos) if (r.name == n && millis() - r.at < 180000) { f = true; break; }
+  for (auto& r : recentPhotos) if (r.name == n && millis() - r.at < RESEND_MS) { f = true; break; }
   xSemaphoreGive(dataMtx);
   return f;
 }
@@ -2755,7 +2756,7 @@ static String ftpStor(Client& d, const String& path) {
   if (skipResend && sentRecently(name)) {
     if (!eof) drain(d);
     free(hb);
-    blog("%s came again within 3 minutes - the camera re-sent it, so it's not printed twice (Print settings to change)", name.c_str());
+    blog("%s came again within 10 seconds - the camera re-sent it, so it's not printed twice (press SET again after 10 seconds for another copy)", name.c_str());
     return "226 Transfer complete";
   }
 
@@ -3125,7 +3126,7 @@ static void handleRoot() {
        String("<option value=30") + (wmMargin10 == 30 ? " selected" : "") + ">Medium</option></select></label>"
        "<label><input type=checkbox name=skipre";
   if (skipResend) h += " checked";
-  h += "> Don't print the same photo twice within 3 minutes <span class=mut>(the camera re-sends a photo after its Wi-Fi drops or it's switched off mid-send)</span></label>";
+  h += "> Don't print the same photo twice within 10 seconds <span class=mut>(the camera can re-send a photo after a Wi-Fi hiccup; after 10 seconds, pressing SET again prints another copy)</span></label>";
   h += "<label><input type=checkbox name=autorf"; if (autoRefill) h += " checked";
   h += "> Reset the ink and paper counts by themselves <span class=mut>(when the printer says it ran out, then prints again after you refill)</span></label>";
   h += ""
