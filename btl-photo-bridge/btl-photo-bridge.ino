@@ -59,7 +59,7 @@
 #include "btl_watermark.h"    // website text in the corner of prints
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.17-test1"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.17-test2"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -93,6 +93,10 @@ int    cassCap   = 54;       // prints per ink cassette (RP-108 = 2 x 54; KP-108
 volatile int cassUsed = 0;   // prints since the last "New cassette"
 volatile bool saveCass = false;
 volatile bool camBusy = false;            // a photo is coming in from the camera
+volatile const char* camStage = "";       // what the camera photo is waiting on, for the stuck-photo guard
+volatile uint32_t loopBeat = 0;           // last time loop() ran, for the freeze guard
+std::string plogPending;                  // log lines not yet saved to flash
+uint32_t bootNum = 0;                     // this start's number, for the saved log
 volatile bool saveColor = false;          // color settings changed from the screen
 volatile bool saveDest = false;           // default printer changed from the screen
 volatile bool saveWm = false;             // corner text turned on/off from the screen or BOOT button
@@ -273,7 +277,57 @@ static void blog(const char* fmt, ...) {
   xSemaphoreTake(dataMtx, portMAX_DELAY);
   logLines.push_front(line);
   while (logLines.size() > 40) logLines.pop_back();
+  if (plogPending.size() < 32768) { plogPending += line.c_str(); plogPending += '\n'; }   // saved to flash every few seconds
   xSemaphoreGive(dataMtx);
+}
+
+// ---------------------------------------------------------------- the log saved to flash
+// Kept through unplugging and restarts, so a problem in the field can be read back at home.
+// /log.txt holds the newest lines; past ~200 KB it becomes /log1.txt and a new one starts.
+#define PLOG_MAX (200 * 1024)
+static void plogFlush() {
+  if (!ffatOk || !dataMtx) return;
+  std::string out;
+  xSemaphoreTake(dataMtx, portMAX_DELAY); out.swap(plogPending); xSemaphoreGive(dataMtx);
+  if (out.empty()) return;
+  static bool started = false;
+  if (!started) {                                   // a clear line between one start and the next
+    started = true;
+    char h[96]; snprintf(h, sizeof(h), "\n---------- start %u (v" FW_VERSION ") ----------\n", (unsigned)bootNum);
+    out.insert(0, h);
+  }
+  File f = FFat.open("/log.txt", FILE_APPEND);
+  if (!f) return;
+  f.write((const uint8_t*)out.data(), out.size());
+  size_t sz = f.size();
+  f.close();
+  if (sz > PLOG_MAX) { FFat.remove("/log1.txt"); FFat.rename("/log.txt", "/log1.txt"); }
+}
+
+// Watches for a stuck bridge and saves the log every few seconds. If a camera photo has been stuck
+// for 2.5 minutes, or the web page side has stopped for 2 minutes, it says why in the saved log and
+// restarts the bridge, which then prints any photo still waiting.
+static void guardTask(void*) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    plogFlush();
+    uint32_t now = millis();
+    const char* why = nullptr; char buf[160];
+    if (otaState == 1) { loopBeat = now; continue; }   // an online update keeps loop() busy on purpose
+    if (camBusy && now - storStartMs > 150000) {
+      snprintf(buf, sizeof(buf), "a camera photo was stuck for %lu s while %s", (unsigned long)((now - storStartMs) / 1000), (const char*)camStage);
+      why = buf;
+    } else if (loopBeat && now - loopBeat > 120000) {
+      snprintf(buf, sizeof(buf), "the bridge's page and settings side stopped for %lu s", (unsigned long)((now - loopBeat) / 1000));
+      why = buf;
+    }
+    if (why) {
+      blog("STUCK: %s - restarting the bridge to recover (waiting photos are kept)", why);
+      plogFlush();
+      delay(200);
+      ESP.restart();
+    }
+  }
 }
 
 // Copies the ESP32's own error messages (for example USB setup failures) into the activity log.
@@ -2436,7 +2490,9 @@ static void shrinkTaskFn(void* arg) {
 static SemaphoreHandle_t shrinkMtx = nullptr;
 static void shrinkBlocking(ShrinkJob* j) {
   if (!shrinkMtx) shrinkMtx = xSemaphoreCreateMutex();
+  camStage = "waiting for the previous photo to finish";
   xSemaphoreTake(shrinkMtx, portMAX_DELAY);              // one photo at a time (shared accumulators)
+  camStage = "resizing it and sending it to the printer";
   j->waiter = xTaskGetCurrentTaskHandle();
   // Its stack is big (decoder + encoder), so it comes from PSRAM: internal RAM is too fragmented for 32 KB in one piece.
   TaskHandle_t h = nullptr;
@@ -2648,7 +2704,7 @@ static void labelDiscover() {
   labelSeen = other; labelSeenIP = otherIP;
 }
 
-struct CamBusyGuard { CamBusyGuard() { camBusy = true; storStartMs = millis(); screenWake(); } ~CamBusyGuard() { camBusy = false; } };
+struct CamBusyGuard { CamBusyGuard() { camStage = "receiving it from the camera"; storStartMs = millis(); camBusy = true; screenWake(); } ~CamBusyGuard() { camBusy = false; camStage = ""; } };
 static String ftpStor(Client& d, const String& path) {
   CamBusyGuard busy;
   String name = path;
@@ -3034,7 +3090,8 @@ static void handleRoot() {
   h += "> Always start the screen <span class=mut>(for screens that don't answer the startup check; restarts the bridge)</span></label></form>";
   h += "</div>";
 
-  h += "<div class=card><h2>Activity</h2><pre id=log>&hellip;</pre></div>";
+  h += "<div class=card><h2>Activity</h2><pre id=log>&hellip;</pre>"
+       "<div class=mut style='margin-top:6px'><a href=/savedlog target=_blank>Saved log</a> (kept through restarts and unplugging: what happened before the last restart is in there)</div></div>";
 
   h += "<div class=card><h2>Print settings</h2><form method=post action=/settings>"
        "<label><input type=radio name=mode value=all";
@@ -3500,6 +3557,7 @@ static void runOnlineUpdate() {
 // Firmware file uploaded from the page (works without internet, e.g. from a phone on BTL-Photo).
 static bool updOk = false; static String updErr;
 static void handleUploadUpdate() {
+  loopBeat = millis();                                   // a big upload keeps loop() here on purpose
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     updOk = false; updErr = "";
@@ -3516,6 +3574,25 @@ static void handleUploadUpdate() {
     if (!updOk) updErr = Update.errorString();
   } else if (up.status == UPLOAD_FILE_ABORTED) { Update.abort(); updErr = "upload interrupted"; }
 }
+// The log saved to flash: older file first, then the current one, newest lines at the bottom.
+static void handleSavedLog() {
+  plogFlush();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain; charset=utf-8", "");
+  server.sendContent("BTL Photo Printer Bridge v" FW_VERSION " - saved log (kept through restarts and unplugging). Newest at the bottom.\n");
+  if (!ffatOk) { server.sendContent("Flash storage isn't available, so nothing was saved.\n"); server.sendContent(""); return; }
+  static char b[2048];
+  for (const char* fn : { "/log1.txt", "/log.txt" }) {
+    File f = FFat.open(fn);
+    if (!f) continue;
+    int n;
+    while ((n = f.read((uint8_t*)b, sizeof(b))) > 0) { server.sendContent(b, n); loopBeat = millis(); }
+    f.close();
+  }
+  server.sendContent("");
+}
+
 static void handleUploadUpdateDone() {
   if (!updOk) { blog("Firmware update failed: %s - nothing changed", updErr.c_str()); redirectHome(); return; }
   blog("Firmware updated - restarting");
@@ -4084,7 +4161,7 @@ void setup() {
       case ESP_RST_USB: why = "restarted over USB (installer)"; break;
       default: break;
     }
-    uint32_t n = prefs.getUInt("boots", 0) + 1; prefs.putUInt("boots", n);
+    uint32_t n = prefs.getUInt("boots", 0) + 1; prefs.putUInt("boots", n); bootNum = n;
     blog("Started v" FW_VERSION " - reason: %s (start number %u)", why, (unsigned)n);
   }
   bool oledOk = oledBegin();                      // early, so the small screen shows something while Wi-Fi starts
@@ -4111,6 +4188,7 @@ void setup() {
 
   persistMtx = xSemaphoreCreateMutex();
   restoreJobs();
+  xTaskCreatePinnedToCore(guardTask, "guard", 6144, nullptr, 2, nullptr, 0);
   screenForce = prefs.getBool("scrforce", false);
   bool screenSeen = prefs.getBool("scrseen", false);   // a screen was found before: start it even if a check misses
   if (screenBegin(screenForce || screenSeen))
@@ -4138,6 +4216,7 @@ void setup() {
 
   server.on("/", HTTP_GET, []() { if (authOrAsk()) handleRoot(); });
   server.on("/status", HTTP_GET, []() { if (authOrAsk()) handleStatus(); });
+  server.on("/savedlog", HTTP_GET, []() { if (authOrAsk()) handleSavedLog(); });
   server.on("/settings", HTTP_POST, []() { if (authOrAsk()) handleSettings(); });
   server.on("/cassette", HTTP_POST, []() { if (authOrAsk()) handleCassette(); });
   server.on("/labelsettings", HTTP_POST, []() { if (authOrAsk()) handleLabelSettings(); });
@@ -4189,6 +4268,7 @@ void setup() {
 }
 
 void loop() {
+  loopBeat = millis();
   serviceImprov();
   server.handleClient();
   serviceRelay();
