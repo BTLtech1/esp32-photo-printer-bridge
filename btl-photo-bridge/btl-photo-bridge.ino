@@ -59,7 +59,7 @@
 #include "btl_watermark.h"    // website text in the corner of prints
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.17-test4"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.18-test1"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
