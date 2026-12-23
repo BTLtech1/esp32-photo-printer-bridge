@@ -139,6 +139,7 @@ A 0.96" or 1.3" I2C OLED (128x64, SSD1306 or SH1106) shows the two numbers that 
 - **Change the default passwords** (`printphoto` for BTL-Photo, `print` for the camera login) before using it around other people. They're printed in these instructions, and the page warns you while they're still in use.
 - **Power loss:** photos waiting in the queue are saved to the board's flash and print when power comes back. A photo that was already going to the printer when the power dropped isn't saved, but it's still on the camera's card, so send it again with SET.
 - **Updating without a cable:** **Update firmware** on the bridge's page. With home Wi-Fi and internet, press **Check for update**, then **Install**. In the field, upload the `btl-photo-bridge-x.y.z.bin` file (not `-full.bin`) from your phone. Settings, counters and waiting photos are kept.
+- **Trying new fixes early (optional):** tick **Get test versions** under **Update firmware**, and **Check for update** offers test versions too. They may have bugs. **Go back to** returns to the released version.
 - **Ink and paper counts reset by themselves:** when the printer says OUT OF PAPER or INK USED UP and then prints again after you refill, the count starts over (it assumes a full stack of paper). Turn it off in Print settings if you'd rather do it by hand.
 - **Why it stopped:** when the printer reports a problem, the screen and status page say it in plain words: OUT OF PAPER, INK USED UP, PAPER JAM, COVER OPEN, NO INK CASSETTE, NO PAPER TRAY or WRONG INK OR PAPER.
 
