@@ -59,7 +59,7 @@
 #include "btl_watermark.h"    // website text in the corner of prints
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.17-test3"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.17-test4"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -130,6 +130,10 @@ uint32_t nextJobId = 1;
 std::vector<uint32_t> jobFilesToDelete;  // printed photos whose saved copies loop() removes
 SemaphoreHandle_t persistMtx = nullptr;  // held while a waiting photo is being written to flash
 String latestVersion = "";         // newest version on the install page, once checked
+String betaVersion = "";           // newest test version (install page's beta folder), when test versions are on
+bool   betaOn = false;             // "Get test versions" ticked
+String installVer;                 // the version chosen for an online update
+bool   installBeta = false;        // ... and whether it comes from the beta folder
 bool fwCardOpen = false, updCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
 volatile bool otaRequested = false;
 bool haveHomeWifi = false;         // a home Wi-Fi is saved
@@ -3049,13 +3053,15 @@ static void handleRoot() {
   if (apOn) { int n = WiFi.softAPgetStationNum();
     h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString() + " (" + String(n) + (n == 1 ? " device" : " devices") + " connected)"; }
   h += " &middot; home Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
-  if (isTestBuild())                                                      // a test build: say so, and offer the way back
-    h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span><b>Test version " FW_VERSION ".</b> "
-         + String(latestVersion.length() ? "The released version is " + esc(latestVersion) + "." : "Press Check for update (Update firmware, below) to see the released version.") + "</span>"
-         + String(latestVersion.length() ? "<form method=post action=/onlineupdate style='margin:0'><button>Go back to " + esc(latestVersion) + "</button></form>" : "") + "</div>";
-  else if (updateOffered())                                               // a newer version was found: say so where it's seen
-    h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span><b>Update available:</b> " + esc(latestVersion) +
-         " (this bridge has " FW_VERSION ")</span><form method=post action=/onlineupdate style='margin:0'><button>Install " + esc(latestVersion) + "</button></form></div>";
+  if (isTestBuild() || updateOffered()) {                                // a test build, or a newer version found: say so where it's seen
+    h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span>";
+    if (isTestBuild()) h += "<b>Test version " FW_VERSION ".</b> " + String(latestVersion.length() ? "The released version is " + esc(latestVersion) + "." : "Check for update (Update firmware, below) shows the released version.");
+    if (updateOffered()) h += String(isTestBuild() ? " " : "") + "<b>Update available:</b> " + esc(bestVersion()) + (isTestBuild() ? "" : " (this bridge has " FW_VERSION ")");
+    h += "</span>";
+    if (updateOffered()) h += updateButton(bestVersion(), "Install");
+    if (goBackOffered()) h += updateButton(latestVersion, "Go back to");
+    h += "</div>";
+  }
 
   if (apOn && apPass == "printphoto" && ftpPass == "print")
     h += "<div class='card warn'>Still using the default passwords (<b>printphoto</b> for " + esc(apSsid) + ", <b>print</b> for the camera login), "
@@ -3282,10 +3288,13 @@ static void handleRoot() {
   bool openFw = fwCardOpen; fwCardOpen = false;           // open once, right after a check
   h += "<div class=card id=fw><details" + String(openFw ? " open" : "") + "><summary>Update firmware (v" FW_VERSION ")</summary>"
        "<form method=post action=/checkupdate style='display:inline'><button>Check for update</button></form> ";
-  if (updateOffered())
-    h += "<form method=post action=/onlineupdate style='display:inline'><button>" + String(newerThan(latestVersion, FW_VERSION) ? "Install " : "Go back to ") + esc(latestVersion) + "</button></form>";
-  else if (latestVersion.length()) h += "<span class=mut>Up to date.</span>";
-  else if (updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
+  if (updateOffered()) h += updateButton(bestVersion(), "Install");
+  if (goBackOffered()) h += updateButton(latestVersion, "Go back to");
+  if (!updateOffered() && latestVersion.length()) h += "<span class=mut>Up to date.</span>";
+  else if (!latestVersion.length() && updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
+  h += "<form method=post action=/beta style='margin-top:8px'><label><input type=checkbox name=beta onchange='this.form.submit()'";
+  if (betaOn) h += " checked";
+  h += "> Get test versions <span class=mut>(new fixes to try early; they may have bugs, and Go back to returns to the released version)</span></label></form>";
   h += "<div class=mut style='margin:6px 0 10px'>Needs home Wi-Fi with internet. Settings, counters and waiting photos are kept.</div>"
        "<form method=post action=/update enctype=multipart/form-data onsubmit='return upFw(this)'>"
        "<label>Or upload the firmware file <input type=file name=f accept='.bin'></label><button id=fwb>Upload and install</button>"
@@ -3474,16 +3483,34 @@ extern uint32_t restartAt;
 extern const uint8_t caBundleStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t caBundleEnd[] asm("_binary_x509_crt_bundle_end");
 
-static bool newerThan(const String& a, const String& b) {    // "1.2.10" > "1.2.9"
+// Compares versions: "1.2.10" > "1.2.9", and a release is newer than its own tests ("0.10.17" > "0.10.17-test3").
+static int cmpVer(const String& a, const String& b) {
   int ai[3] = { 0 }, bi[3] = { 0 };
   sscanf(a.c_str(), "%d.%d.%d", &ai[0], &ai[1], &ai[2]); sscanf(b.c_str(), "%d.%d.%d", &bi[0], &bi[1], &bi[2]);
-  for (int i = 0; i < 3; i++) if (ai[i] != bi[i]) return ai[i] > bi[i];
-  return false;
+  for (int i = 0; i < 3; i++) if (ai[i] != bi[i]) return ai[i] > bi[i] ? 1 : -1;
+  int da = a.indexOf('-'), db = b.indexOf('-');
+  if (da < 0 && db < 0) return 0;
+  if (da < 0) return 1;                                  // the release beats its tests
+  if (db < 0) return -1;
+  auto tail = [](const String& s) { int i = s.length(); while (i > 0 && isdigit((unsigned char)s[i - 1])) i--; return s.substring(i).toInt(); };
+  int ta = tail(a), tb = tail(b);
+  return ta == tb ? 0 : (ta > tb ? 1 : -1);
 }
+static bool newerThan(const String& a, const String& b) { return cmpVer(a, b) > 0; }
 
-// A test build ("0.10.17-test1") always offers the released version, so it can go back to it.
 static bool isTestBuild() { return strchr(FW_VERSION, '-') != nullptr; }
-static bool updateOffered() { return latestVersion.length() && (newerThan(latestVersion, FW_VERSION) || isTestBuild()); }
+// The newest version this bridge may take: the release, or a test version when those are turned on.
+static String bestVersion() {
+  String v = latestVersion;
+  if (betaOn && betaVersion.length() && (!v.length() || newerThan(betaVersion, v))) v = betaVersion;
+  return v;
+}
+static bool updateOffered() { String v = bestVersion(); return v.length() && newerThan(v, FW_VERSION); }
+// On a test version: the way back to the released version.
+static bool goBackOffered() { return isTestBuild() && latestVersion.length() && newerThan(FW_VERSION, latestVersion); }
+static String updateButton(const String& v, const char* verb) {
+  return "<form method=post action=/onlineupdate style='display:inline;margin:0'><input type=hidden name=v value='" + esc(v) + "'><button>" + verb + " " + esc(v) + "</button></form> ";
+}
 
 static void redirectToFw() { fwCardOpen = true; server.sendHeader("Location", "/#fw"); server.send(303); }
 static void handleCheckUpdate() {
@@ -3500,17 +3527,38 @@ static void handleCheckUpdate() {
   http.end();
   if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page"); redirectToFw(); return; }
   latestVersion = v; updCheckFailed = false;
-  if (newerThan(v, FW_VERSION)) blog("Update available: %s (this bridge has %s)", v.c_str(), FW_VERSION);
+  betaVersion = "";
+  if (betaOn) {                                           // the beta folder may be empty: that's fine
+    HTTPClient hb;
+    if (hb.begin(c, UPDATE_SITE "/beta/version.json?x=" + String(millis())) && hb.GET() == 200) {
+      String body = hb.getString();
+      int i = body.indexOf("\"version\":\"");
+      if (i >= 0) { i += 11; betaVersion = body.substring(i, body.indexOf('"', i)); }
+    }
+    hb.end();
+  }
+  if (updateOffered()) blog("Update available: %s (this bridge has %s)", bestVersion().c_str(), FW_VERSION);
   else if (isTestBuild()) blog("Released version: %s (this bridge has the test version %s)", v.c_str(), FW_VERSION);
-  else blog("Up to date (%s)", FW_VERSION);
+  else blog("Up to date (%s%s)", FW_VERSION, betaOn ? ", test versions checked too" : "");
+  redirectToFw();
+}
+
+static void handleBeta() {
+  betaOn = server.hasArg("beta"); prefs.putBool("beta", betaOn);
+  if (!betaOn) betaVersion = "";
+  blog("Test versions: %s", betaOn ? "on (Check for update looks for them too)" : "off (released versions only)");
   redirectToFw();
 }
 
 static void handleOnlineUpdate() {
-  if (!updateOffered()) { redirectHome(); return; }
+  String v = server.arg("v");
+  if (!v.length()) v = bestVersion();
+  bool ok = v.length() && (v == latestVersion || (betaOn && v == betaVersion));
+  if (!ok) { redirectHome(); return; }
+  installVer = v; installBeta = (v != latestVersion);
   String h = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Updating</title>";
   h += PAGE_STYLE;
-  h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=card><h2>Updating to " + esc(latestVersion) + "</h2>"
+  h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=card><h2>Updating to " + esc(installVer) + "</h2>"
        "<div style='background:#333;border-radius:6px;height:14px;overflow:hidden'><div id=b style='background:var(--acc);height:100%;width:0%;transition:width .4s'></div></div>"
        "<p id=m>Starting the download...</p><p class=mut>Don't unplug the bridge. Settings, counters and waiting photos are kept.</p></div>"
        "<script>var t0=Date.now(),done=0;function back(){fetch('/status').then(function(){location='/'}).catch(function(){setTimeout(back,1500)})}"
@@ -3533,7 +3581,7 @@ static void handleOtaStatus() {
 // /otastatus for the progress, so the web server is kept answering while the download runs.
 static void runOnlineUpdate() {
   otaRequested = false;
-  String url = UPDATE_SITE "/firmware/btl-photo-bridge-" + latestVersion + ".bin";
+  String url = String(UPDATE_SITE) + (installBeta ? "/beta" : "") + "/firmware/btl-photo-bridge-" + installVer + ".bin";
   blog("Updating from %s", url.c_str());
   NetworkClientSecure c;
   c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
@@ -4111,7 +4159,7 @@ void setup() {
 
   prefs.begin("btlphoto", false);
   printMode = prefs.getInt("mode", 0);
-  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelPick = prefs.getString("lpick", ""); relayOn = prefs.getBool("relay", true);
+  routeStars = prefs.getBool("route", true); defaultDest = prefs.getInt("dest", DEST_SELPHY); labelPick = prefs.getString("lpick", ""); relayOn = prefs.getBool("relay", true); betaOn = prefs.getBool("beta", false);
   minRating = prefs.getInt("minr", 3);
   shrinkOn = prefs.getBool("shrink", true);
   skipResend = prefs.getBool("skipre", true);
@@ -4261,6 +4309,7 @@ void setup() {
   server.on("/security", HTTP_POST, []() { if (authOrAsk()) handleSecurity(); });
   server.on("/checkupdate", HTTP_POST, []() { if (authOrAsk()) handleCheckUpdate(); });
   server.on("/onlineupdate", HTTP_POST, []() { if (authOrAsk()) handleOnlineUpdate(); });
+  server.on("/beta", HTTP_POST, []() { if (authOrAsk()) handleBeta(); });
   server.on("/update", HTTP_POST, []() { if (authOrAsk()) handleUploadUpdateDone(); }, handleUploadUpdate);
   server.begin();
 
