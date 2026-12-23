@@ -2,9 +2,10 @@ name: Build firmware and install page
 
 # main = the released version (install page and online updates).
 # beta = the newest test version, published in the site's beta/ folder for bridges with "Get test versions" ticked.
+# Only main may publish the site, so after updating the beta branch, run this workflow on main (Run workflow).
 on:
   push:
-    branches: [main, beta]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
