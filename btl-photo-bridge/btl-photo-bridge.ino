@@ -58,7 +58,7 @@
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
 
-#define FW_VERSION    "0.10.17"
+#define FW_VERSION    "0.10.18"
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -124,11 +124,13 @@ uint32_t nextJobId = 1;
 std::vector<uint32_t> jobFilesToDelete;  // printed photos whose saved copies loop() removes
 SemaphoreHandle_t persistMtx = nullptr;  // held while a waiting photo is being written to flash
 String latestVersion = "";         // newest version on the install page, once checked
+std::string plogPending;                  // log lines not yet saved to flash
+uint32_t bootNum = 0;                     // this start's number, for the saved log
 String betaVersion = "";           // newest test version (install page's beta folder), when test versions are on
 bool   betaOn = false;             // "Get test versions" ticked
 String installVer;                 // the version chosen for an online update
 bool   installBeta = false;        // ... and whether it comes from the beta folder
-bool fwCardOpen = false, updCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
+bool fwCardOpen = false, updCheckFailed = false, betaCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
 volatile bool otaRequested = false;
 bool haveHomeWifi = false;         // a home Wi-Fi is saved
 static uint32_t staNext = 0, staTryUntil = 0; static bool staEver = false;   // our own, gentle reconnecting (see loop)
@@ -276,8 +278,34 @@ static void blog(const char* fmt, ...) {
   xSemaphoreTake(dataMtx, portMAX_DELAY);
   logLines.push_front(line);
   while (logLines.size() > 40) logLines.pop_back();
+  if (plogPending.size() < 32768) { plogPending += line.c_str(); plogPending += '\n'; }   // saved to flash every few seconds
   xSemaphoreGive(dataMtx);
 }
+
+// ---------------------------------------------------------------- the log saved to flash
+// Kept through unplugging and restarts, so a problem in the field can be read back at home.
+// /log.txt holds the newest lines; past ~200 KB it becomes /log1.txt and a new one starts.
+#define PLOG_MAX (200 * 1024)
+static void plogFlush() {
+  if (!ffatOk || !dataMtx) return;
+  std::string out;
+  xSemaphoreTake(dataMtx, portMAX_DELAY); out.swap(plogPending); xSemaphoreGive(dataMtx);
+  if (out.empty()) return;
+  static bool started = false;
+  if (!started) {                                   // a clear line between one start and the next
+    started = true;
+    char h[96]; snprintf(h, sizeof(h), "\n---------- start %u (v" FW_VERSION ") ----------\n", (unsigned)bootNum);
+    out.insert(0, h);
+  }
+  File f = FFat.open("/log.txt", FILE_APPEND);
+  if (!f) return;
+  f.write((const uint8_t*)out.data(), out.size());
+  size_t sz = f.size();
+  f.close();
+  if (sz > PLOG_MAX) { FFat.remove("/log1.txt"); FFat.rename("/log.txt", "/log1.txt"); }
+}
+
+static void plogTask(void*) { for (;;) { vTaskDelay(pdMS_TO_TICKS(3000)); plogFlush(); } }
 
 // Copies the ESP32's own error messages (for example USB setup failures) into the activity log.
 static vprintf_like_t prevLog = nullptr;
@@ -3039,7 +3067,8 @@ static void handleRoot() {
   h += "> Always start the screen <span class=mut>(for screens that don't answer the startup check; restarts the bridge)</span></label></form>";
   h += "</div>";
 
-  h += "<div class=card><h2>Activity</h2><pre id=log>&hellip;</pre></div>";
+  h += "<div class=card><h2>Activity</h2><pre id=log>&hellip;</pre>"
+       "<div class=mut style='margin-top:6px'><a href=/savedlog target=_blank>Saved log</a> (kept through restarts and unplugging: what happened before the last restart is in there)</div></div>";
 
   h += "<div class=card><h2>Print settings</h2><form method=post action=/settings>"
        "<label><input type=radio name=mode value=all";
@@ -3231,7 +3260,8 @@ static void handleRoot() {
        "<form method=post action=/checkupdate style='display:inline'><button>Check for update</button></form> ";
   if (updateOffered()) h += updateButton(bestVersion(), "Install");
   if (goBackOffered()) h += updateButton(latestVersion, "Go back to");
-  if (!updateOffered() && latestVersion.length()) h += "<span class=mut>Up to date.</span>";
+  if (betaOn && betaCheckFailed) h += "<span class=mut>Couldn't look up test versions. Press Check for update to try again.</span>";
+  else if (!updateOffered() && latestVersion.length()) h += "<span class=mut>Up to date.</span>";
   else if (!latestVersion.length() && updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
   h += "<form method=post action=/beta style='margin-top:8px'><label><input type=checkbox name=beta onchange='this.form.submit()'";
   if (betaOn) h += " checked";
@@ -3454,41 +3484,53 @@ static String updateButton(const String& v, const char* verb) {
 }
 
 static void redirectToFw() { fwCardOpen = true; server.sendHeader("Location", "/#fw"); server.send(303); }
-static void handleCheckUpdate() {
-  if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
-  NetworkClientSecure c;
-  c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
-  HTTPClient http;
-  String v;
-  if (http.begin(c, UPDATE_SITE "/version.json?x=" + String(millis())) && http.GET() == 200) {
-    String body = http.getString();
-    int i = body.indexOf("\"version\":\"");
-    if (i >= 0) { i += 11; v = body.substring(i, body.indexOf('"', i)); }
+// The version named in a version.json on the install page, or "" (code says why: 404 = nothing there).
+// Each try gets its own connection: closing one wipes its certificate setup, so it can't be used twice.
+static String siteVersion(const char* path, int& code) {
+  code = 0;
+  for (int t = 0; t < 2; t++) {
+    if (t) delay(300);
+    NetworkClientSecure c;
+    c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
+    HTTPClient http;
+    if (!http.begin(c, String(UPDATE_SITE) + path + "?x=" + String(millis()))) continue;
+    code = http.GET();
+    String v;
+    if (code == 200) {
+      String body = http.getString();
+      int i = body.indexOf("\"version\":\"");
+      if (i >= 0) { i += 11; v = body.substring(i, body.indexOf('"', i)); }
+    }
+    http.end();
+    if (v.length() || code == 404) return v;
   }
-  http.end();
-  if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page"); redirectToFw(); return; }
+  return "";
+}
+static void handleCheckUpdate() {
+  betaCheckFailed = false;
+  if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
+  int code;
+  String v = siteVersion("/version.json", code);
+  if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page (code %d)", code); redirectToFw(); return; }
   latestVersion = v; updCheckFailed = false;
   betaVersion = "";
   if (betaOn) {                                           // the beta folder may be empty: that's fine
-    HTTPClient hb;
-    if (hb.begin(c, UPDATE_SITE "/beta/version.json?x=" + String(millis())) && hb.GET() == 200) {
-      String body = hb.getString();
-      int i = body.indexOf("\"version\":\"");
-      if (i >= 0) { i += 11; betaVersion = body.substring(i, body.indexOf('"', i)); }
-    }
-    hb.end();
+    betaVersion = siteVersion("/beta/version.json", code);
+    betaCheckFailed = !betaVersion.length() && code != 404;
+    if (betaCheckFailed) blog("Update check: couldn't look up test versions (code %d)", code);
   }
   if (updateOffered()) blog("Update available: %s (this bridge has %s)", bestVersion().c_str(), FW_VERSION);
-  else if (isTestBuild()) blog("Released version: %s (this bridge has the test version %s)", v.c_str(), FW_VERSION);
-  else blog("Up to date (%s%s)", FW_VERSION, betaOn ? ", test versions checked too" : "");
+  else if (isTestBuild()) blog("Released version: %s, newest test version: %s (this bridge has the test version %s)", v.c_str(), betaVersion.length() ? betaVersion.c_str() : "not checked", FW_VERSION);
+  else blog("Up to date (%s; newest test version: %s)", FW_VERSION, betaVersion.length() ? betaVersion.c_str() : betaOn ? "none found" : "not checked");
   redirectToFw();
 }
 
 static void handleBeta() {
   betaOn = server.hasArg("beta"); prefs.putBool("beta", betaOn);
-  if (!betaOn) betaVersion = "";
-  blog("Test versions: %s", betaOn ? "on (Check for update looks for them too)" : "off (released versions only)");
-  redirectToFw();
+  betaVersion = ""; betaCheckFailed = false;
+  blog("Test versions: %s", betaOn ? "on" : "off (released versions only)");
+  if (betaOn && WiFi.status() == WL_CONNECTED) handleCheckUpdate();      // ticked: look right away
+  else redirectToFw();
 }
 
 static void handleOnlineUpdate() {
@@ -3563,6 +3605,25 @@ static void handleUploadUpdate() {
     if (!updOk) updErr = Update.errorString();
   } else if (up.status == UPLOAD_FILE_ABORTED) { Update.abort(); updErr = "upload interrupted"; }
 }
+// The log saved to flash: older file first, then the current one, newest lines at the bottom.
+static void handleSavedLog() {
+  plogFlush();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain; charset=utf-8", "");
+  server.sendContent("BTL Photo Printer Bridge v" FW_VERSION " - saved log (kept through restarts and unplugging). Newest at the bottom.\n");
+  if (!ffatOk) { server.sendContent("Flash storage isn't available, so nothing was saved.\n"); server.sendContent(""); return; }
+  static char b[2048];
+  for (const char* fn : { "/log1.txt", "/log.txt" }) {
+    File f = FFat.open(fn);
+    if (!f) continue;
+    int n;
+    while ((n = f.read((uint8_t*)b, sizeof(b))) > 0) { server.sendContent(b, n); }
+    f.close();
+  }
+  server.sendContent("");
+}
+
 static void handleUploadUpdateDone() {
   if (!updOk) { blog("Firmware update failed: %s - nothing changed", updErr.c_str()); redirectHome(); return; }
   blog("Firmware updated - restarting");
@@ -3943,7 +4004,7 @@ bool improvConnect(const char *ssid, const char *password) {
 
 static void serviceImprov() {
   improv.handle();
-  if (restartAt && (int32_t)(millis() - restartAt) > 0) ESP.restart();
+  if (restartAt && (int32_t)(millis() - restartAt) > 0) { plogFlush(); ESP.restart(); }
 }
 
 // Joins the home Wi-Fi if one is saved. The camera network (access point) is already up by then.
@@ -4118,7 +4179,7 @@ void setup() {
       case ESP_RST_USB: why = "restarted over USB (installer)"; break;
       default: break;
     }
-    uint32_t n = prefs.getUInt("boots", 0) + 1; prefs.putUInt("boots", n);
+    uint32_t n = prefs.getUInt("boots", 0) + 1; prefs.putUInt("boots", n); bootNum = n;
     blog("Started v" FW_VERSION " - reason: %s (start number %u)", why, (unsigned)n);
   }
   bool oledOk = oledBegin();                      // early, so the small screen shows something while Wi-Fi starts
@@ -4145,6 +4206,7 @@ void setup() {
 
   persistMtx = xSemaphoreCreateMutex();
   restoreJobs();
+  xTaskCreatePinnedToCore(plogTask, "savelog", 6144, nullptr, 1, nullptr, 0);
   screenForce = prefs.getBool("scrforce", false);
   bool screenSeen = prefs.getBool("scrseen", false);   // a screen was found before: start it even if a check misses
   if (screenBegin(screenForce || screenSeen))
@@ -4171,6 +4233,7 @@ void setup() {
   camData.listen(FTP_PASV_PORT);
 
   server.on("/", HTTP_GET, []() { if (authOrAsk()) handleRoot(); });
+  server.on("/savedlog", HTTP_GET, []() { if (authOrAsk()) handleSavedLog(); });
   server.on("/status", HTTP_GET, []() { if (authOrAsk()) handleStatus(); });
   server.on("/settings", HTTP_POST, []() { if (authOrAsk()) handleSettings(); });
   server.on("/cassette", HTTP_POST, []() { if (authOrAsk()) handleCassette(); });
