@@ -43,6 +43,7 @@
 #include <Update.h>             // firmware updates over Wi-Fi
 #include <HTTPUpdate.h>
 #include <NetworkClientSecure.h>
+#include <string>
 #include "img_converters.h"   // JPEG encoder from the ESP32 core
 #include "btl_tjpgd.h"        // JPEG decoder (TJpgDec): fallback
 #include "esp_jpeg_dec.h"     // Espressif's fast JPEG decoder (libraries/esp_new_jpeg): the normal path
