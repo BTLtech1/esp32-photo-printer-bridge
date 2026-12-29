@@ -8,6 +8,7 @@ Print straight from your camera with a ~$10 ESP32-S3 board. Review a shot, press
 - **Two print modes.** Print every photo you send, or only photos you've rated in camera (for example 3 stars and up).
 - **Print queue.** Send several photos in a row; they wait their turn while the printer is busy.
 - **Status page.** See the printer, the activity log and the exact camera settings at `http://btl-photo.local`.
+- **Saved log.** The activity log is kept through restarts and unplugging, so a problem in the field can be read afterwards: **Saved log**, under Activity.
 
 Tested with a **Canon EOS R6 Mark II** and a **Canon SELPHY CP1500**. Other cameras with FTP transfer and other printers that support IPP (AirPrint/Mopria) should work too; more printers are planned.
 
