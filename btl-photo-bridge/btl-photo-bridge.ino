@@ -59,7 +59,7 @@
 #include "btl_watermark.h"    // website text in the corner of prints
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.18-test1"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.19-test1"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -134,7 +134,7 @@ String betaVersion = "";           // newest test version (install page's beta f
 bool   betaOn = false;             // "Get test versions" ticked
 String installVer;                 // the version chosen for an online update
 bool   installBeta = false;        // ... and whether it comes from the beta folder
-bool fwCardOpen = false, updCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
+bool fwCardOpen = false, updCheckFailed = false, betaCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
 volatile bool otaRequested = false;
 bool haveHomeWifi = false;         // a home Wi-Fi is saved
 static uint32_t staNext = 0, staTryUntil = 0; static bool staEver = false;   // our own, gentle reconnecting (see loop)
@@ -3290,7 +3290,8 @@ static void handleRoot() {
        "<form method=post action=/checkupdate style='display:inline'><button>Check for update</button></form> ";
   if (updateOffered()) h += updateButton(bestVersion(), "Install");
   if (goBackOffered()) h += updateButton(latestVersion, "Go back to");
-  if (!updateOffered() && latestVersion.length()) h += "<span class=mut>Up to date.</span>";
+  if (betaOn && betaCheckFailed) h += "<span class=mut>Couldn't look up test versions. Press Check for update to try again.</span>";
+  else if (!updateOffered() && latestVersion.length()) h += "<span class=mut>Up to date.</span>";
   else if (!latestVersion.length() && updCheckFailed) h += "<span class=mut>Couldn't check (needs home Wi-Fi with internet).</span>";
   h += "<form method=post action=/beta style='margin-top:8px'><label><input type=checkbox name=beta onchange='this.form.submit()'";
   if (betaOn) h += " checked";
@@ -3513,41 +3514,53 @@ static String updateButton(const String& v, const char* verb) {
 }
 
 static void redirectToFw() { fwCardOpen = true; server.sendHeader("Location", "/#fw"); server.send(303); }
-static void handleCheckUpdate() {
-  if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
-  NetworkClientSecure c;
-  c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
-  HTTPClient http;
-  String v;
-  if (http.begin(c, UPDATE_SITE "/version.json?x=" + String(millis())) && http.GET() == 200) {
-    String body = http.getString();
-    int i = body.indexOf("\"version\":\"");
-    if (i >= 0) { i += 11; v = body.substring(i, body.indexOf('"', i)); }
+// The version named in a version.json on the install page, or "" (code says why: 404 = nothing there).
+// Each try gets its own connection: closing one wipes its certificate setup, so it can't be used twice.
+static String siteVersion(const char* path, int& code) {
+  code = 0;
+  for (int t = 0; t < 2; t++) {
+    if (t) delay(300);
+    NetworkClientSecure c;
+    c.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
+    HTTPClient http;
+    if (!http.begin(c, String(UPDATE_SITE) + path + "?x=" + String(millis()))) continue;
+    code = http.GET();
+    String v;
+    if (code == 200) {
+      String body = http.getString();
+      int i = body.indexOf("\"version\":\"");
+      if (i >= 0) { i += 11; v = body.substring(i, body.indexOf('"', i)); }
+    }
+    http.end();
+    if (v.length() || code == 404) return v;
   }
-  http.end();
-  if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page"); redirectToFw(); return; }
+  return "";
+}
+static void handleCheckUpdate() {
+  betaCheckFailed = false;
+  if (WiFi.status() != WL_CONNECTED) { updCheckFailed = true; blog("Update check: needs home Wi-Fi with internet (or upload the file instead)"); redirectToFw(); return; }
+  int code;
+  String v = siteVersion("/version.json", code);
+  if (!v.length()) { updCheckFailed = true; blog("Update check failed: couldn't reach the install page (code %d)", code); redirectToFw(); return; }
   latestVersion = v; updCheckFailed = false;
   betaVersion = "";
   if (betaOn) {                                           // the beta folder may be empty: that's fine
-    HTTPClient hb;
-    if (hb.begin(c, UPDATE_SITE "/beta/version.json?x=" + String(millis())) && hb.GET() == 200) {
-      String body = hb.getString();
-      int i = body.indexOf("\"version\":\"");
-      if (i >= 0) { i += 11; betaVersion = body.substring(i, body.indexOf('"', i)); }
-    }
-    hb.end();
+    betaVersion = siteVersion("/beta/version.json", code);
+    betaCheckFailed = !betaVersion.length() && code != 404;
+    if (betaCheckFailed) blog("Update check: couldn't look up test versions (code %d)", code);
   }
   if (updateOffered()) blog("Update available: %s (this bridge has %s)", bestVersion().c_str(), FW_VERSION);
-  else if (isTestBuild()) blog("Released version: %s (this bridge has the test version %s)", v.c_str(), FW_VERSION);
-  else blog("Up to date (%s%s)", FW_VERSION, betaOn ? ", test versions checked too" : "");
+  else if (isTestBuild()) blog("Released version: %s, newest test version: %s (this bridge has the test version %s)", v.c_str(), betaVersion.length() ? betaVersion.c_str() : "not checked", FW_VERSION);
+  else blog("Up to date (%s; newest test version: %s)", FW_VERSION, betaVersion.length() ? betaVersion.c_str() : betaOn ? "none found" : "not checked");
   redirectToFw();
 }
 
 static void handleBeta() {
   betaOn = server.hasArg("beta"); prefs.putBool("beta", betaOn);
-  if (!betaOn) betaVersion = "";
-  blog("Test versions: %s", betaOn ? "on (Check for update looks for them too)" : "off (released versions only)");
-  redirectToFw();
+  betaVersion = ""; betaCheckFailed = false;
+  blog("Test versions: %s", betaOn ? "on" : "off (released versions only)");
+  if (betaOn && WiFi.status() == WL_CONNECTED) handleCheckUpdate();      // ticked: look right away
+  else redirectToFw();
 }
 
 static void handleOnlineUpdate() {
@@ -4035,7 +4048,7 @@ bool improvConnect(const char *ssid, const char *password) {
 
 static void serviceImprov() {
   improv.handle();
-  if (restartAt && (int32_t)(millis() - restartAt) > 0) ESP.restart();
+  if (restartAt && (int32_t)(millis() - restartAt) > 0) { plogFlush(); ESP.restart(); }
 }
 
 // Joins the home Wi-Fi if one is saved. The camera network (access point) is already up by then.
