@@ -58,9 +58,10 @@
 #include "btl_oled.h"         // optional small OLED
 #include "btl_thermal.h"      // photos on thermal label / receipt printers
 #include "btl_watermark.h"    // website text in the corner of prints
+#include "btl_wifi.h"         // saved Wi-Fi networks and when to look for them
 #include "btl_relay.h"        // printer answers rewritten for the computer pass-through
 
-#define FW_VERSION    "0.10.19-test1"     // a test build: not on the install page (a "-" marks a test build)
+#define FW_VERSION    "0.10.19-test2"     // a test build: not on the install page (a "-" marks a test build)
 #define HOSTNAME      "btl-photo"
 #define FTP_PORT      21
 #define FTP_PASV_PORT 50021
@@ -138,7 +139,9 @@ bool   installBeta = false;        // ... and whether it comes from the beta fol
 bool fwCardOpen = false, updCheckFailed = false, betaCheckFailed = false;   // after "Check for update", reopen the page at that card with the answer
 volatile bool otaRequested = false;
 bool haveHomeWifi = false;         // a home Wi-Fi is saved
-static uint32_t staNext = 0, staTryUntil = 0; static bool staEver = false;   // our own, gentle reconnecting (see loop)
+static std::vector<WifiNet> wifiNets;   // the saved networks, newest first
+static WifiPlan wifiPlan;               // when to look for them (see serviceWifi)
+volatile bool queueSending = false;     // a waiting photo is being sent to the printer
 volatile int otaState = 0, otaPct = 0;   // online update: 0 idle, 1 downloading, 2 installed (restarting), 3 failed
 String otaErr;
 String lastWhy = "";               // last printer problem logged
@@ -1510,8 +1513,12 @@ static bool authOrAsk() {
 static void printTask(void*) {
   uint32_t lastPoll = 0, lastDiscover = 0, lastLabelLook = 0;
   for (;;) {
-    if (!thermalActive() && (lastLabelLook == 0 || millis() - lastLabelLook > (labelOk ? 60000u : 15000u))) {
-      lastLabelLook = millis();
+    // Each look takes 3 seconds, so not while a photo is coming in or waiting. A label bridge that was never
+    // chosen is only offered on the page: a few looks after the start, then every 5 minutes.
+    static int labelLooks = 0;
+    uint32_t labelGap = labelPick.length() ? (labelOk ? 60000u : 15000u) : (labelLooks < 4 ? 15000u : 300000u);
+    if (!thermalActive() && !camBusy && queueLen() == 0 && (lastLabelLook == 0 || millis() - lastLabelLook > labelGap)) {
+      lastLabelLook = millis(); if (labelLooks < 4) labelLooks++;
       labelDiscover();
     }
     if (!printerAvailable()) {
@@ -1528,7 +1535,9 @@ static void printTask(void*) {
           xSemaphoreTake(dataMtx, portMAX_DELAY);
           Job j = jobs.front();
           xSemaphoreGive(dataMtx);
+          queueSending = true;
           uint16_t st = sendBufferJob(j);
+          queueSending = false;
           bool done = true;
           if (st < 0x0100) {
             blog("Printing %s (%s) - sent over %s in %.1f s, printer took %.1f s to accept", j.name.c_str(), fmtSize(j.len).c_str(), curUsb ? "USB" : "Wi-Fi", lastSendMs / 1000.0, lastAnswerMs / 1000.0);
@@ -2702,11 +2711,14 @@ static void labelDiscover() {
     if (labelPick.length() && host == labelPick) {
       if (!labelOk || ip != labelIP) blog("Label bridge %s is on the network (%s) - photo labels print there", host.c_str(), ip.toString().c_str());
       labelIP = ip; labelHostName = host; labelOk = true; sawPick = true;
-    } else if (!other.length()) { other = host; otherIP = ip; }
+    } else if (!other.length() || host == labelSeen) { other = host; otherIP = ip; }
   }
   // One that was never chosen is only mentioned, never used.
-  if (other.length() && other != labelSeen && !labelPick.length())
+  static std::vector<String> told;                       // each one is logged once per start
+  if (other.length() && !labelPick.length() && std::find(told.begin(), told.end(), other) == told.end()) {
+    told.push_back(other);
     blog("Found label bridge %s (%s). It is NOT used for photos unless you choose it in the Label printer card.", other.c_str(), otherIP.toString().c_str());
+  }
   labelSeen = other; labelSeenIP = otherIP;
 }
 
@@ -3053,7 +3065,7 @@ static void handleRoot() {
   h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=mut>v" FW_VERSION;
   if (apOn) { int n = WiFi.softAPgetStationNum();
     h += " &middot; camera network <b>" + esc(apSsid) + "</b>: " + AP_IP.toString() + " (" + String(n) + (n == 1 ? " device" : " devices") + " connected)"; }
-  h += " &middot; home Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
+  h += " &middot; Wi-Fi: " + ip + " (http://" + hostName + ".local)</div>";
   if (isTestBuild() || updateOffered()) {                                // a test build, or a newer version found: say so where it's seen
     h += "<div class=card style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'><span>";
     if (isTestBuild()) h += "<b>Test version " FW_VERSION ".</b> " + String(latestVersion.length() ? "The released version is " + esc(latestVersion) + "." : "Check for update (Update firmware, below) shows the released version.");
@@ -3315,9 +3327,15 @@ static void handleRoot() {
        "<div class=mut>No internet (in the field)? Download <b>btl-photo-bridge-x.y.z.bin</b> from the install page's firmware folder beforehand, "
        "then upload it here from your phone on " + esc(apSsid) + ". Not the -full.bin file.</div></form></details></div>";
 
-  h += "<div class=card><details><summary>Home Wi-Fi (optional: printer over Wi-Fi, page from your normal network)</summary><form method=post action=/savewifi>"
-       "<label>Wi-Fi name <input name=ssid></label><label>Password <input name=pass type=password></label>"
-       "<button>Save and restart</button><div class=mut>2.4 GHz networks only.</div></form></details></div>";
+  h += "<div class=card><details><summary>Wi-Fi networks (optional: home, travel router, phone hotspot)</summary>";
+  bool staUp = WiFi.status() == WL_CONNECTED; String staName = staUp ? WiFi.SSID() : String("");
+  for (auto& w : wifiNets)
+    h += "<form method=post action=/forgetwifi style='display:flex;gap:10px;align-items:center;margin:6px 0'><input type=hidden name=ssid value='" + esc(w.ssid.c_str()) + "'><b>" + esc(w.ssid.c_str()) + "</b>" +
+         (staUp && staName == w.ssid.c_str() ? "<span class=mut>connected</span>" : "") + "<button>Forget</button></form>";
+  if (!staUp && wifiNets.size()) h += "<form method=post action=/lookwifi><button>Look for Wi-Fi now</button></form>";
+  h += "<form method=post action=/savewifi style='margin-top:10px'><label>Wi-Fi name <input name=ssid maxlength=32></label><label>Password <input name=pass type=password maxlength=64></label>"
+       "<button>Add and restart</button><div class=mut>2.4 GHz networks only. Up to " + String(WIFI_MAX) + " are kept (a sixth replaces the oldest), and the bridge joins the strongest one it finds when it starts. "
+       "While you're out it only looks when no photo is being sent or printed.</div></form></details></div>";
 
   h += "<script>async function u(){try{const s=await(await fetch('/status')).json();"
        "pr.textContent=s.printer;ps.textContent=s.pstate+(s.reasons&&s.reasons!='none'?' ('+s.reasons+')':'');"
@@ -3575,12 +3593,19 @@ static void handleOnlineUpdate() {
   h += "</head><body><h1>BTL Photo Printer Bridge</h1><div class=card><h2>Updating to " + esc(installVer) + "</h2>"
        "<div style='background:#333;border-radius:6px;height:14px;overflow:hidden'><div id=b style='background:var(--acc);height:100%;width:0%;transition:width .4s'></div></div>"
        "<p id=m>Starting the download...</p><p class=mut>Don't unplug the bridge. Settings, counters and waiting photos are kept.</p></div>"
-       "<script>var t0=Date.now(),done=0;function back(){fetch('/status').then(function(){location='/'}).catch(function(){setTimeout(back,1500)})}"
-       "function tick(){if(done)return;fetch('/otastatus').then(function(r){return r.json()}).then(function(j){"
-       "if(j.s==1){b.style.width=j.p+'%';m.textContent='Downloading and installing: '+j.p+'%'}"
-       "else if(j.s==2){done=1;b.style.width='100%';m.textContent='Installed. The bridge is restarting; this page comes back by itself.';setTimeout(back,4000)}"
+       // Every request gives up after 4 s, so one lost answer can't freeze the page. "Nothing running" (s = 0) means
+       // the bridge has already restarted: the update finished while the page wasn't getting answers.
+       "<script>var done=0,p=-1,moved=Date.now();"
+       "function get(u){var c=new AbortController(),k=setTimeout(function(){c.abort()},4000);return fetch(u,{signal:c.signal,cache:'no-store'}).then(function(r){return r.text()}).finally(function(){clearTimeout(k)})}"
+       "function back(){get('/otastatus').then(function(){location='/'}).catch(function(){setTimeout(back,1500)})}"
+       "function fin(t){done=1;b.style.width='100%';m.textContent=t;setTimeout(back,4000)}"
+       "function tick(){if(done)return;get('/otastatus').then(function(x){var j=JSON.parse(x);"
+       "if(j.s==1){if(j.p!=p){p=j.p;moved=Date.now()}b.style.width=j.p+'%';m.textContent='Downloading and installing: '+j.p+'%'}"
+       "else if(j.s==2)fin('Installed. The bridge is restarting; this page comes back by itself.');"
        "else if(j.s==3){done=1;m.innerHTML='Update failed: '+j.e+'. Nothing changed. <a href=/ style=\"color:#8cf\">Back</a>'}"
-       "setTimeout(tick,700)}).catch(function(){if(Date.now()-t0>180000){location='/'}else setTimeout(tick,1200)})}"
+       "else fin('The bridge has restarted. Opening its page...')}).catch(function(){}).then(function(){"
+       "if(done)return;var w=Date.now()-moved;if(w>90000)m.innerHTML='No progress for '+Math.round(w/1000)+' seconds. Unplugging the bridge and plugging it back in is safe: it starts the version it had, or the new one if it was finished. <a href=/ style=\"color:#8cf\">Try its page</a>';"
+       "setTimeout(tick,900)})}"
        "setTimeout(tick,800)</script></body></html>";
   otaState = 1; otaPct = 0; otaErr = "";
   server.send(200, "text/html", h);
@@ -3611,6 +3636,7 @@ static void runOnlineUpdate() {
     blog("Update installed - restarting");
     uint32_t t = millis();
     while (millis() - t < 2500) { server.handleClient(); delay(10); }   // let the page hear the good news
+    plogFlush();
     ESP.restart();
   }
   otaErr = httpUpdate.getLastErrorString(); otaState = 3;
@@ -4005,10 +4031,25 @@ static void handleApSettings() {
   redirectHome();
 }
 
+// The first one is also kept under the old single-network names, so an older version still finds it.
+static void saveWifiNets() {
+  for (int i = 0; i < WIFI_MAX; i++) {
+    String a = "ws" + String(i), b = "wp" + String(i);
+    if (i < (int)wifiNets.size()) { prefs.putString(a.c_str(), wifiNets[i].ssid.c_str()); prefs.putString(b.c_str(), wifiNets[i].pass.c_str()); }
+    else if (prefs.isKey(a.c_str())) { prefs.remove(a.c_str()); prefs.remove(b.c_str()); }
+  }
+  prefs.putString("ssid", wifiNets.empty() ? "" : wifiNets[0].ssid.c_str());
+  prefs.putString("pass", wifiNets.empty() ? "" : wifiNets[0].pass.c_str());
+  prefs.putBool("wset", true);
+}
+
 static void handleSaveWifi() {
   String s = server.arg("ssid"), p = server.arg("pass");
   if (!s.length()) { server.send(400, "text/plain", "Wi-Fi name is required"); return; }
-  prefs.putString("ssid", s); prefs.putString("pass", p);
+  if (s.length() > 32) { server.send(400, "text/plain", "Wi-Fi name: 32 characters at most"); return; }
+  if (p.length() > 64) { server.send(400, "text/plain", "Password: 64 characters at most"); return; }
+  wifiAdd(wifiNets, s.c_str(), p.c_str()); saveWifiNets();
+  blog("Wi-Fi %s saved (%u saved) - restarting", s.c_str(), (unsigned)wifiNets.size());
   String h = "<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
     "<body style='font-family:sans-serif;background:#111;color:#eee;padding:16px;line-height:1.5'><h2>Saved. The bridge is restarting to join " + esc(s) + "</h2>"
     "<p><b>This page will stop responding</b>, and your phone or computer may drop off the bridge's network. That's expected.</p>"
@@ -4020,7 +4061,18 @@ static void handleSaveWifi() {
   h += ".</p>";
   server.send(200, "text/html", h);
   delay(1500);
+  plogFlush();
   ESP.restart();
+}
+
+static void handleForgetWifi() {
+  String s = server.arg("ssid");
+  if (wifiForget(wifiNets, s.c_str())) { saveWifiNets(); haveHomeWifi = !wifiNets.empty(); blog("Wi-Fi %s forgotten", s.c_str()); }
+  redirectHome();
+}
+static void handleLookWifi() {
+  if (WiFi.status() != WL_CONNECTED && haveHomeWifi) { wifiPlan.force(millis()); blog("Looking for a saved Wi-Fi (asked on the page)"); }
+  redirectHome();
 }
 
 // =============================================================== Wi-Fi
@@ -4033,14 +4085,22 @@ static void improvShowAddress() {               // the installer shows this as t
   improv.setDeviceName(improvName);
 }
 
+static int wifiStep = 0;                         // 0 idle, 1 scanning, 2 joining
+static void wifiStop() {
+  if (wifiStep == 1) { esp_wifi_scan_stop(); WiFi.scanDelete(); }
+  if (wifiStep == 2) esp_wifi_disconnect();
+  wifiStep = 0;
+}
+
 // Called by the web installer with the Wi-Fi name and password typed on the install page.
 bool improvConnect(const char *ssid, const char *password) {
+  wifiStop();
   WiFi.disconnect();
   WiFi.begin(ssid, password);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(250);
   if (WiFi.status() != WL_CONNECTED) return false;
-  prefs.putString("ssid", ssid); prefs.putString("pass", password);
+  wifiAdd(wifiNets, ssid, password ? password : ""); saveWifiNets();
   improvShowAddress();
   blog("Wi-Fi set from the installer: %s, %s", ssid, WiFi.localIP().toString().c_str());
   restartAt = millis() + 4000;                  // after the installer shows "connected"
@@ -4052,30 +4112,112 @@ static void serviceImprov() {
   if (restartAt && (int32_t)(millis() - restartAt) > 0) { plogFlush(); ESP.restart(); }
 }
 
-// Joins the home Wi-Fi if one is saved. The camera network (access point) is already up by then.
-static bool connectWifi() {
-  String s = prefs.getString("ssid", ""), p = prefs.getString("pass", "");
-  if (s.length()) {
-    WiFi.begin(s.c_str(), p.c_str());
-  } else if (strlen(WIFI_SSID)) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-  } else {
-    wifi_config_t conf;                         // network saved by an earlier sketch
-    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0]) {
+static void loadWifiNets() {
+  wifiNets.clear();
+  for (int i = WIFI_MAX - 1; i >= 0; i--) {
+    String a = "ws" + String(i), b = "wp" + String(i);
+    if (prefs.isKey(a.c_str())) wifiAdd(wifiNets, prefs.getString(a.c_str(), "").c_str(), prefs.getString(b.c_str(), "").c_str());
+  }
+  String s = prefs.getString("ssid", "");               // saved by a version that knew only one network
+  if (s.length()) wifiAdd(wifiNets, s.c_str(), prefs.getString("pass", "").c_str());
+  if (!prefs.getBool("wset", false)) {
+    if (wifiNets.empty() && strlen(WIFI_SSID)) wifiAdd(wifiNets, WIFI_SSID, WIFI_PASS);
+    wifi_config_t conf;                                 // network saved by an earlier sketch
+    if (wifiNets.empty() && esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0]) {
       char ss[33] = {0}, pp[65] = {0};
       memcpy(ss, conf.sta.ssid, 32); memcpy(pp, conf.sta.password, 64);
-      WiFi.begin(ss, pp);
-    } else {
-      bootMark("no saved Wi-Fi");
-      return false;
+      wifiAdd(wifiNets, ss, pp);
     }
+    if (!wifiNets.empty()) saveWifiNets();
   }
+}
+static bool wifiScanStart() { return WiFi.scanNetworks(true, true, false, 120) != WIFI_SCAN_FAILED; }   // about 2 seconds, in the background
+static std::vector<WifiTry> wifiScanResult(int n) {
+  std::vector<WifiSeen> seen;
+  for (int i = 0; i < n; i++) seen.push_back(WifiSeen{ WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i) });
+  WiFi.scanDelete();
+  return wifiOrder(wifiNets, seen);
+}
+static void wifiJoin(const WifiTry& t) {
+  esp_wifi_disconnect(); delay(60);
+  const WifiNet& w = wifiNets[t.net];
+  WiFi.begin(w.ssid.c_str(), w.pass.empty() ? nullptr : w.pass.c_str(), t.channel);
+}
+
+// At the start: joins the strongest saved network around. The camera network (access point) is already up by then.
+static bool connectWifi() {
+  loadWifiNets();
+  if (wifiNets.empty()) { bootMark("no saved Wi-Fi"); return false; }
   haveHomeWifi = true;
-  bootMark("connecting to saved Wi-Fi");
-  Serial.println("Connecting to Wi-Fi");          // no dots: they'd hide the installer's replies
-  uint32_t t = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t < 20000) { serviceImprov(); delay(10); }
-  return WiFi.status() == WL_CONNECTED;
+  WiFi.setAutoReconnect(false);                         // serviceWifi does this, gently
+  bootMark("looking for a saved Wi-Fi");
+  Serial.println("Connecting to Wi-Fi");                // no dots: they'd hide the installer's replies
+  uint32_t t0 = millis();
+  for (int round = 0; round < 2; round++) {
+    int n = -1;
+    if (wifiScanStart()) {
+      uint32_t t = millis();
+      while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && millis() - t < 8000) { serviceImprov(); delay(10); }
+    }
+    if (WiFi.status() == WL_CONNECTED) return true;     // set from the installer meanwhile
+    if (n < 0) { esp_wifi_scan_stop(); WiFi.scanDelete(); continue; }
+    for (auto& w : wifiScanResult(n))
+      for (int k = 0; k < 2 && millis() - t0 < 35000; k++) {
+        if (w.net >= (int)wifiNets.size()) break;
+        wifiJoin(w);
+        uint32_t t = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - t < 8000) { serviceImprov(); delay(10); }
+        if (WiFi.status() == WL_CONNECTED) return true;
+      }
+  }
+  return false;
+}
+
+// Something that a look for Wi-Fi would stall: a photo coming in, going to the printer, or being printed.
+static bool radioBusy() {
+  static uint32_t printingSince = 0;                    // an old "printing" from a printer that's gone doesn't count forever
+  if (printerState != 4) printingSince = 0; else if (!printingSince) printingSince = millis() | 1;
+  return camBusy || liveClient || queueSending || otaState == 1 || (printingSince && millis() - printingSince < 180000);
+}
+
+// Runs from loop(): notes Wi-Fi coming and going, and looks for a saved network when it's gone (rules in btl_wifi.h).
+static void serviceWifi() {
+  static bool wasUp = false; static String upName; static bool missSaid = false;
+  static std::vector<WifiTry> tries; static size_t tryPos = 0; static uint32_t until = 0;
+  uint32_t now = millis();
+  bool up = WiFi.status() == WL_CONNECTED, busy = radioBusy();
+  wifiPlan.busyNow(busy, now);
+  if (up != wasUp) {
+    wasUp = up;
+    if (up) { upName = WiFi.SSID(); improvShowAddress(); blog("Wi-Fi connected: %s, http://%s", upName.c_str(), WiFi.localIP().toString().c_str()); }
+    else { blog("Wi-Fi %s lost - looking for it now and then, never while a photo is sent or printed", upName.c_str()); wifiPlan.lost(now); }
+    missSaid = false;
+  }
+  if (up) { wifiPlan.connected(); wifiStep = 0; return; }
+  if (!haveHomeWifi) { wifiStop(); return; }
+  if (busy) {                                           // a photo comes first: drop the look and try again later
+    if (wifiStep) { wifiStop(); wifiPlan.next = now + 60000; }
+    return;
+  }
+  bool missed = false;
+  if (wifiStep == 0) {
+    if (!wifiPlan.mayLook(now, busy, WiFi.softAPgetStationNum())) return;
+    if (wifiScanStart()) { wifiStep = 1; until = now + 8000; } else missed = true;
+  } else if (wifiStep == 1) {
+    int n = WiFi.scanComplete();
+    if (n >= 0) {
+      tries = wifiScanResult(n); tryPos = 0;
+      if (tries.empty()) missed = true;
+      else { wifiJoin(tries[0]); wifiStep = 2; until = millis() + 10000; }
+    } else if (n == WIFI_SCAN_FAILED || (int32_t)(now - until) > 0) missed = true;
+  } else if ((int32_t)(now - until) > 0) {
+    if (++tryPos < tries.size() && tries[tryPos].net < (int)wifiNets.size()) { wifiJoin(tries[tryPos]); until = millis() + 10000; }
+    else missed = true;
+  }
+  if (missed) {
+    wifiStop(); wifiPlan.missed(now);
+    if (!missSaid) { missSaid = true; blog("No saved Wi-Fi found here - looking less and less often (up to every 5 minutes)"); }
+  }
 }
 
 // =============================================================== setup / loop
@@ -4242,10 +4384,7 @@ void setup() {
   if (apOn) bootMark("camera network up");
   bool wifiOk = connectWifi();
   esp_log_level_set("*", ESP_LOG_ERROR);
-  // Searching for the home Wi-Fi takes the radio away from the bridge's own network every few seconds, and
-  // cameras then can't connect to it. So away from home the bridge stops searching (see loop for when it looks again).
-  WiFi.setAutoReconnect(false);
-  if (!wifiOk && haveHomeWifi) { esp_wifi_disconnect(); staNext = millis() + 300000; }
+  if (!wifiOk && haveHomeWifi) { esp_wifi_disconnect(); wifiPlan.notAtStart(millis()); }   // away from home: see serviceWifi
   bootMark(wifiOk ? "home Wi-Fi connected" : "no home Wi-Fi");
   if (wifiOk) improvShowAddress();
 
@@ -4267,7 +4406,7 @@ void setup() {
   if (oledOk) blog("Small OLED found on IO4/IO5");
   if (oledOk) oledNote("Ready", wifiOk ? WiFi.localIP().toString().c_str() : AP_IP.toString().c_str(), 3000);
   if (apOn) blog("Camera network %s: address %s", apSsid.c_str(), AP_IP.toString().c_str());
-  if (haveHomeWifi && !wifiOk) blog("Home Wi-Fi not found - not searching for it while anything is connected here, so cameras can connect");
+  if (haveHomeWifi && !wifiOk) blog("No saved Wi-Fi found - not looking again while anything is connected here, so cameras can connect");
   if (wifiOk) blog("Bridge ready at http://%s  (PSRAM %s, %u KB internal RAM free, resizer buffers %s)", WiFi.localIP().toString().c_str(), psramFound() ? "on" : "OFF",
                    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), resSums ? "reserved" : "NOT reserved");
   else blog("Home Wi-Fi not connected - page at http://%s on the camera network  (PSRAM %s)", AP_IP.toString().c_str(), psramFound() ? "on" : "OFF");
@@ -4312,6 +4451,8 @@ void setup() {
   server.on("/testprint", HTTP_POST, []() { if (authOrAsk()) handleTestPrintDone(); }, handleTestUpload);
   server.on("/preview", HTTP_POST, []() { if (authOrAsk()) handlePreviewDone(); }, handleTestUpload);
   server.on("/savewifi", HTTP_POST, []() { if (authOrAsk()) handleSaveWifi(); });
+  server.on("/forgetwifi", HTTP_POST, []() { if (authOrAsk()) handleForgetWifi(); });
+  server.on("/lookwifi", HTTP_POST, []() { if (authOrAsk()) handleLookWifi(); });
   server.on("/apsettings", HTTP_POST, []() { if (authOrAsk()) handleApSettings(); });
   server.on("/screenforce", HTTP_POST, []() {
     if (!authOrAsk()) return;
@@ -4376,25 +4517,6 @@ void loop() {
       if (n != wasSta) { blog(n > wasSta ? "A device joined the bridge's Wi-Fi (%d connected now)" : "A device left the bridge's Wi-Fi (%d connected now)", n); wasSta = n; }
     }
   }
-  static bool wasUp = false;                      // home Wi-Fi can come and go; note it in the log
-  bool up = WiFi.status() == WL_CONNECTED;
-  if (up != wasUp) {
-    wasUp = up;
-    if (up) { improvShowAddress(); blog("Home Wi-Fi connected: http://%s", WiFi.localIP().toString().c_str()); }
-    else { blog("Home Wi-Fi lost - trying again every 30 seconds"); staNext = millis() + 3000; staTryUntil = 0; }
-  }
-  if (up) { staEver = true; staTryUntil = 0; }
-  else if (haveHomeWifi) {
-    // Each try takes the radio off the bridge's own network for a few seconds. If the home Wi-Fi was there
-    // earlier, keep trying (every 30 s). If it was never found since power-on, we're probably in the field:
-    // only look every 5 minutes, and only while no camera or printer is on the bridge's network.
-    uint32_t now = millis();
-    if (staTryUntil) {
-      if ((int32_t)(now - staTryUntil) > 0) { esp_wifi_disconnect(); staTryUntil = 0; staNext = now + (staEver ? 30000 : 300000); }
-    } else if ((int32_t)(now - staNext) > 0) {
-      if (staEver || WiFi.softAPgetStationNum() == 0) { WiFi.reconnect(); staTryUntil = now + 12000; }
-      else staNext = now + 60000;
-    }
-  }
+  serviceWifi();
   delay(2);
 }
